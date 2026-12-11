@@ -3,6 +3,7 @@ name: Publish to PyPI
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 jobs:
   sdist:
@@ -19,6 +20,24 @@ jobs:
           name: sdist
           path: dist/*.tar.gz
 
+  linux-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: pip install build wheel auditwheel
+      - run: |
+          gcc -O3 -mavx2 -mfma -fopenmp -fPIC -shared -o spur_math/libspur_kernels.so src/spur_kernels.c -lm
+          python -m build --wheel --no-isolation
+          python -m wheel tags --platform-tag linux_x86_64 dist/spur_math-*py3-none-any.whl
+          auditwheel repair dist/spur_math-*linux_x86_64.whl --wheel-dir wheelhouse
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-wheel
+          path: wheelhouse/*.whl
+
   win-wheel:
     runs-on: windows-latest
     steps:
@@ -30,8 +49,7 @@ jobs:
         run: |
           pip install build wheel numpy
           python build_package.py
-          python -m wheel tags --platform-tag win_amd64 \
-              dist/spur_math-*py3-none-any.whl
+          python -m wheel tags --platform-tag win_amd64 dist/spur_math-*py3-none-any.whl
           rm -f dist/spur_math-*py3-none-any.whl
       - uses: actions/upload-artifact@v6
         with:
@@ -39,7 +57,7 @@ jobs:
           path: dist/*.whl
 
   upload:
-    needs: [sdist, win-wheel]
+    needs: [sdist, linux-wheel, win-wheel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v6
@@ -49,7 +67,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
-      - run: mkdir dist && cp artifacts/sdist/* artifacts/win-wheel/* dist/
+      - run: mkdir -p dist && cp artifacts/sdist/* artifacts/linux-wheel/* artifacts/win-wheel/* dist/
       - name: Twine check + upload
         env:
           TWINE_USERNAME: __token__
