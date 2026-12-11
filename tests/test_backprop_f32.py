@@ -1,4 +1,6 @@
 """Backward erf/tanh/sigmoid + fp32 : gradchecks et exactitude."""
+import statistics
+import time
 import numpy as np
 import pytest
 
@@ -37,11 +39,12 @@ def test_matmul_nt_f32_exact():
 
 
 def test_f32_faster_than_f64():
-    import time
     rng = np.random.default_rng(1)
     A64 = rng.normal(0, 1, (1024, 1024))
     A32 = A64.astype(np.float32)
     sm.matmul_nt(A64, A64); sm.matmul_nt(A32, A32)  # warmup
-    t0 = time.perf_counter(); sm.matmul_nt(A64, A64); t64 = time.perf_counter() - t0
-    t0 = time.perf_counter(); sm.matmul_nt(A32, A32); t32 = time.perf_counter() - t0
-    assert t32 < t64  # fp32 doit gagner (x~2)
+    t64_runs, t32_runs = [], []
+    for _ in range(3):
+        t0 = time.perf_counter(); sm.matmul_nt(A64, A64); t64_runs.append(time.perf_counter() - t0)
+        t0 = time.perf_counter(); sm.matmul_nt(A32, A32); t32_runs.append(time.perf_counter() - t0)
+    assert statistics.median(t32_runs) < statistics.median(t64_runs)  # fp32 doit gagner (x~2)
