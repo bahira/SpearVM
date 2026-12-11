@@ -2,7 +2,7 @@
 
 **CPU-native SIMD math and neural network kernels — Python / C, no GPU required.**
 
-![CPU](https://img.shields.io/badge/CPU-AVX2%20%2F%20AVX512-6366f1?style=flat-square) ![MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)
+![CPU](https://img.shields.io/badge/CPU-AVX2%20%2F%20AVX512-6366f1?style=flat-square) ![MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
 ## Quick start
 
@@ -46,6 +46,16 @@ python -m pytest tests/ -q
 ## Limitations
 
 CPU only; no universal performance advantage. The fused GELU approximation has documented maximum error around 2e-5. Published Linux packaging requires a new release. Full precision tables, architecture and roadmap are preserved in the [original technical notes](docs/README-technical-original.md).
+
+## Enterprise Support & Custom SIMD Kernel Engineering
+
+Need custom AVX2 / AVX-512 / NEON C99 kernels, zero-`libm` transcendental approximations, or low-latency CPU inference optimization tailored to your production workload?
+
+- **Custom Kernel Fusion & Tuning:** Tailored SIMD transcendental activations (`gelu`, `erf`, `silu`, `exp`), prepacked GEMM/GEMV micro-kernels, and x64 JIT specialization.
+- **Cross-Platform Packaging & Integration:** Standalone C99 static/shared libraries and clean Python/C++ bindings with reproducible numerical parity suites.
+- **Inference & Compression Consulting:** Full-stack CPU/GPU runtime optimization paired with [XENO](https://github.com/bahira/xeno-2765) lossless BF16 compression.
+
+**Inquiries & Consulting:** Open an issue on [GitHub](https://github.com/bahira/SpearVM/issues) or support ongoing open-source development via [Ko-fi](https://ko-fi.com/bahira).
 
 ## License
 
