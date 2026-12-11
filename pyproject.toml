@@ -4,20 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spur-math"
-version = "0.5.3"
+version = "0.5.4"
 description = "Accelerated AVX2 math kernels with certified SPEAR polynomials (gelu, erf, tanh), tiled matmul and fused FFN layer with backprop"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.8"
 dependencies = ["numpy"]
 authors = [{name = "bahira"}]
 keywords = ["simd", "avx2", "math", "erf", "tanh", "gelu"]
 classifiers = [
-    "Programming Language :: Python :: 3",
-    "Programming Language :: C",
-    "Topic :: Scientific/Engineering",
-    "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: C",
+  "Topic :: Scientific/Engineering",
+  "Intended Audience :: Science/Research",
 ]
+
+[project.urls]
+Homepage = "https://github.com/bahira/SpearVM"
+Repository = "https://github.com/bahira/SpearVM"
+Funding = "https://ko-fi.com/bahira"
 
 [tool.setuptools]
 packages = ["spur_math"]
