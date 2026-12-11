@@ -1,6 +1,4 @@
-include LICENSE
-include README.md
-include pyproject.toml
-include setup.py
-recursive-include src *.c
+include LICENSE README.md Makefile build_package.py pyproject.toml setup.py
 recursive-include include *.h
+recursive-include src *.c *.h
+recursive-include spur_math *.py
