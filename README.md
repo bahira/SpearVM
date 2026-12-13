@@ -6,7 +6,7 @@ training loop with Adam, and a portable x64 JIT. It targets x86-64 with AVX2 + F
 selects AVX-512 automatically when available.
 
 The interesting part is not raw speed. It is that a full training and serving path
-fits in one dependency-free library you can read end to end.
+fits in one small library you can read end to end.
 
 ![CPU](https://img.shields.io/badge/CPU-AVX2%20%2F%20AVX512-6366f1?style=flat-square)
 ![MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)
