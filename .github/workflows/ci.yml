@@ -80,7 +80,7 @@ jobs:
           python-version: "3.11"
 
       - name: Build deps
-        run: pip install build wheel auditwheel
+        run: pip install --upgrade "setuptools>=77" build wheel auditwheel
 
       - name: Compile + package (build_package gere le .so linux)
         run: |
@@ -125,7 +125,7 @@ jobs:
           python-version: "3.11"
       - name: Build a clean source distribution with no precompiled library
         run: |
-          python -m pip install build wheel
+          python -m pip install --upgrade "setuptools>=77" build wheel
           python -m build --sdist --no-isolation
       - name: Install from sdist and compile on first import
         run: |
