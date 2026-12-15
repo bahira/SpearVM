@@ -1,0 +1,19 @@
+# Copy this file to <repo>/.github/workflows/community.yml
+# sync-community.ps1 does the copy for every repo of an account.
+name: community
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  community:
+    uses: bahira/.github/.github/workflows/community.yml@main
