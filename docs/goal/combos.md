@@ -57,18 +57,25 @@ off. The machinery is exact and reusable; the upgrade path is a better draft
 (train longer, or MTP heads sharing the target's embeddings) and a more
 expensive target (longer ctx, where one target pass is worth more).
 
-## C4. Linear/softmax attention A/B in MiniGPT  [IN PROGRESS - on CI]
+## C4. Linear/softmax attention A/B in MiniGPT  [DONE, measured - quality cost reproduced]
 
 Ingredients: MiniMax's hybrid lesson, C2, MiniGPT training loop.
-Novelty: low-medium (MiniMax did it at scale); the honest local question is
-whether the quality cost reproduces on a 0.1M-param char LM.
-Feasibility: `attn="linear"` is now a MiniGPT option (forward, exact
-backward, checkpoint, generate all handle it); the 7:1 *hybrid* itself needs
-a multi-layer stack that MiniGPT does not have yet.
+Novelty: low-medium (MiniMax did it at scale); the honest local question was
+whether the quality cost reproduces on a 0.1M-param char LM - it does.
+Feasibility: `attn="linear"` is a MiniGPT option (forward, exact backward,
+checkpoint, generate); the 7:1 *hybrid* itself needs a multi-layer stack
+that MiniGPT does not have yet.
 Verification: `test_gradcheck_f64[linear]` passes at the same 1e-6 threshold
-as softmax; `examples/bench_hybrid.py` (Audit CI) trains both variants with
-identical corpus, seed, batch order and steps - 2 seeds - and times one
-forward at T=512. Quality numbers pending CI.
+as softmax; `bench_hybrid.py` on the ubuntu CI runner, same corpus / batch
+order / 120 steps / 2 seeds: mean final loss **softmax 2.8056 vs linear
+3.6037** - the linear block loses ~0.8 nats at short context, exactly the
+MiniMax "pure linear degrades short-T quality" wall. Forward speed at T=512
+(B=2, whole block): softmax 13.1 ms vs linear 14.8 ms - at this size the
+GEMMs dominate and the prefix-scan implementation (which materializes the
+outer-product tensor) does not pay yet; the isolated attention bench shows
+where it does (C2, 26.8x at T=2048). Honest conclusion: linear attention is
+a long-context tool, and a hybrid layout (or a fused scan kernel) is the
+documented upgrade path.
 
 ## C5. PHOTON-lite hierarchy on MiniGPT
 

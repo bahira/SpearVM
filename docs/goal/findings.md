@@ -21,6 +21,8 @@ plus the analysis (survey -> mapping -> ranked combos).
 | M4 KV cache (C1) | done | bit-exact vs full recompute (test atol 1e-12; CI logits diff 0.0); speedup 1.06-1.11x / 1.24-1.29x / 1.65-1.76x / 3.00-3.32x at ctx 32/64/128/256 | ctx > window falls back to recompute (documented) |
 | M4 Linear attention (C2) | done | exact vs the quadratic definition (1e-12), finite-difference gradcheck of dq/dk/dv; speedup 1.75x / 3.44x / 6.97x / 14.61x / 26.76x at T=128..2048 | softmax arm is numpy, not the AVX2 kernel; quality not measured (C4) |
 | M4 Speculative decoding (C3) | done | output identical to plain greedy (f64 K=1,3,5; f32 K=3; f32 K=2,4,8 within the window); acceptance 24.1/12.0/6.0%, speedup 0.59x/0.44x/0.29x (K=2/4/8) | negative speed result with this draft; exactness holds only inside ctx |
+| M4 Exact accumulation + Freivalds (C7) | done | order-free exact sums (50 permutations), P^-rounds false accept, audit O(1) on a correct product and >1e6 on a corrupted entry | exact path is a Python loop: a checker, not a hot path |
+| M4 Linear attention in MiniGPT (C4) | done | gradcheck f64 at the same 1e-6 as softmax; quality A/B on CI: softmax 2.8056 vs linear 3.6037 mean loss (2 seeds) - the published short-T wall reproduced; forward at T=512 13.1 vs 14.8 ms | one block only (no 7:1 hybrid stack); no fused scan kernel |
 
 ## The three honest lessons
 

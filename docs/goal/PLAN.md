@@ -37,4 +37,12 @@ combinations - measured, not asserted.
     machinery is exact but the draft is too weak - branch
     `audit/combo-specdecode`.
 - M2 in progress: `mapping.md` written for DeepSeek/MiniMax/Photon +
-  kernel-forge + speararchitecture; superspear and xeno rows pending.
+  kernel-forge + speararchitecture + xeno; superspear rows pending.
+- M4 extended (5 measured prototypes, all CI-verified): the 3 above plus
+  - exact accumulation + Freivalds audit (`spur_math/exact.py`, C7):
+    order-free exact sums, P^-rounds false accept, exact matmul audit -
+    branch `audit/combo-exact-attn`.
+  - linear attention as a MiniGPT option (C4): gradchecked at 1e-6, but the
+    quality A/B on CI shows the published wall - softmax 2.8056 vs linear
+    3.6037 mean loss (2 seeds, 120 steps), and no forward win at T=512
+    (13.1 vs 14.8 ms) - same branch.
