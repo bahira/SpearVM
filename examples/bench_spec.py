@@ -61,9 +61,10 @@ print("== training ==")
 train(target, X, y, 120, 64, rng, "target")
 train(draft, X, y, 120, 64, rng, "draft ")
 
-seed = text[:CTX]
+seed = text[:16]                                # leave room inside ctx
 N = 48
 ref = greedy(target, seed, N)
+assert len(ref) == N, "bench vacuous: no room left in the window"
 t0 = time.perf_counter()
 greedy(target, seed, N)
 t_plain = time.perf_counter() - t0

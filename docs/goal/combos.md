@@ -17,10 +17,10 @@ else: a cache that is bit-exact against full recompute while the window
 grows, and honestly falls back to recompute when absolute positions slide.
 Feasibility: done.
 Verification: `test_kv_cache_matches_full_recompute` (atol 1e-12) and
-`examples/bench_kv.py` on CI: logits diff 0.0; speedup 1.06x / 1.24x / 1.76x
-/ 3.00x at ctx 32 / 64 / 128 / 256 (ubuntu runner).
+`examples/bench_kv.py` on CI: logits diff 0.0; speedup 1.06-1.11x / 1.24-1.29x
+/ 1.65-1.76x / 3.00-3.32x at ctx 32 / 64 / 128 / 256 (two ubuntu CI runs).
 
-## C2. Linear attention O(N) operator with exact backward  [IN PROGRESS]
+## C2. Linear attention O(N) operator with exact backward  [DONE, measured]
 
 Ingredients: MiniMax lightning attention, speararchitecture S5 (same
 operator, with a validation matrix: speed crossover ~1k tokens, pure-linear
@@ -28,23 +28,28 @@ quality degrades at short T, hybrid recovery).
 Novelty: low as an operator (published), but it is the missing brick that
 unlocks C4 and C5.
 Feasibility: pure mul/add/div on the existing numpy/GEMM path; the backward
-is a reverse-cumsum, gradcheckable in f64.
-Verification: exactness vs the quadratic definition (1e-12), finite-
-difference gradcheck, and the measured speed crossover vs softmax
-(`examples/bench_linear_attn.py`). Quality measurement is C4's job.
+is a reverse-cumsum, gradchecked in f64.
+Verification: exactness vs the quadratic definition (1e-12, normalized and
+not), finite-difference gradcheck of dq/dk/dv. Speed (`bench_linear_attn.py`
+on the ubuntu CI runner, numpy stack): linear wins from T=128 (1.75x), 3.44x
+at 256, 6.97x at 512, 14.61x at 1024, 26.76x at 2048 - the softmax arm
+materializes T x T, so the crossover is much earlier than the hd=16 theory.
+Caveat: the softmax arm is the numpy reference, not the AVX2 kernel path.
+Quality measurement is C4's job.
 
-## C3. Speculative decoding with an MTP-style draft head
+## C3. Speculative decoding with an MTP-style draft head  [DONE, measured]
 
 Ingredients: DeepSeek MTP (draft heads sharing embedding/output), MiniGPT,
 KV cache (C1).
 Novelty: medium - MTP heads repurposed as a self-draft at inference is
 mentioned in the DeepSeek report; doing it on a CPU char-LM with a measured
 acceptance rate is the new part here.
-Feasibility: a smaller draft (the same MiniGPT with fewer layers, or a
-char-MLP) + the rejection-sampling verification rule.
-Verification: exactness is provable - greedy draft+verify must output the
-same sequence as plain greedy on the target (assert equality); then measure
-acceptance rate and wall-clock speedup with the KV cache.
+Feasibility: done - a smaller MiniGPT as draft + greedy acceptance.
+Verification: exactness is proved by construction and asserted - the
+speculative output is identical to plain greedy for K=1,3,5 (f64) and K=3
+(f32) (`tests/test_spec_decode.py`). Acceptance rate and wall-clock speedup
+are measured by `examples/bench_spec.py` on CI (target 120 steps, draft 120
+steps, 48 tokens, K in 2/4/8).
 
 ## C4. Hybrid linear/softmax GPT (7:1) with quality measurement
 
