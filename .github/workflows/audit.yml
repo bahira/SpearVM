@@ -1,0 +1,64 @@
+name: Audit
+
+on:
+  push:
+    branches: ["audit/**"]
+  workflow_dispatch:
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Deps
+        run: |
+          pip install numpy pytest scipy wheel scikit-learn
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Compile kernels + JIT
+        run: |
+          gcc -O3 -mavx2 -mfma -fopenmp -shared -o spur_math/libspur_kernels.so src/spur_kernels.c
+          gcc -O2 -mavx2 -mfma -fPIC -Iinclude -shared -o spur_math/spur_jit.so src/spur_posix.c -lm
+
+      - name: Full test suite
+        env:
+          PYTHONPATH: .
+        run: python -m pytest tests/ -q
+
+  bench-ab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: branch
+      - uses: actions/checkout@v5
+        with:
+          ref: master
+          path: baseline
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - run: pip install numpy
+
+      - name: Compile baseline (master)
+        working-directory: baseline
+        run: gcc -O3 -mavx2 -mfma -fopenmp -shared -o spur_math/libspur_kernels.so src/spur_kernels.c
+
+      - name: Compile branch
+        working-directory: branch
+        run: gcc -O3 -mavx2 -mfma -fopenmp -shared -o spur_math/libspur_kernels.so src/spur_kernels.c
+
+      - name: Bench baseline (master)
+        working-directory: baseline
+        run: PYTHONPATH=. python ../branch/examples/bench_audit.py
+
+      - name: Bench branch
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_audit.py

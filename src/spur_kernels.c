@@ -54,6 +54,10 @@ static int spur_use_avx512(int prefers_512){
     }
 }
 
+/* Sous ce seuil le fork/join OpenMP (~dizaines-100 us) coute plus que le
+   travail : mesure dans examples/bench_audit.py (plateau ns/elt a petit n). */
+#define SPUR_OMP_MIN 16384
+
 #ifdef SPIR_HAS_TARGET_ATTR
 __attribute__((target("avx512f,avx512vl")))
 #endif
@@ -247,7 +251,7 @@ void spur_batch_gelu_erf(const double* x,double* out,long long n){
     __m256d inv=_mm256_set1_pd(0.7071067811865476);
     __m256d chi=_mm256_set1_pd(3.5),clo=_mm256_set1_pd(-3.5);
     __m256d one=_mm256_set1_pd(1.0),zero=_mm256_setzero_pd(),half=_mm256_set1_pd(0.5);
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(n>SPUR_OMP_MIN)
     for(long long i=0;i<vec;i+=4){
         __m256d vx=_mm256_loadu_pd(x+i);
         __m256d u=_mm256_mul_pd(vx,inv);
@@ -695,10 +699,54 @@ static inline double gelu_erf_grad_d(double x){
     return 0.5*(1.0+h)+0.5*x*c*hp;
 }
 
+/* Meme derivee, 4 lanes AVX2 : Horner + derivee de Horner vectoriels,
+   clamp |u|<=3.5, saturation identique au scalaire (u>3.5 -> 1, u<-3.5 -> 0). */
+static inline __m256d gelu_erf_grad_v(__m256d vx){
+    const __m256d c   = _mm256_set1_pd(0.7071067811865476);
+    const __m256d half= _mm256_set1_pd(0.5);
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d lim = _mm256_set1_pd(3.5);
+    const __m256d zero= _mm256_setzero_pd();
+    __m256d u = _mm256_mul_pd(vx,c);
+    __m256d uc= _mm256_min_pd(lim,_mm256_max_pd(_mm256_sub_pd(zero,lim),u));
+    __m256d y = _mm256_mul_pd(uc,uc);
+    __m256d P = _mm256_set1_pd(SPV2_ERF_N[4]), dP = zero;
+    for(int i=3;i>=0;i--){
+        __m256d ndP = _mm256_fmadd_pd(dP,y,P);
+        P = _mm256_fmadd_pd(P,y,_mm256_set1_pd(SPV2_ERF_N[i]));
+        dP = ndP;
+    }
+    __m256d D = _mm256_set1_pd(SPV2_ERF_D[5]), dD = zero;
+    for(int i=4;i>=0;i--){
+        __m256d ndD = _mm256_fmadd_pd(dD,y,D);
+        D = _mm256_fmadd_pd(D,y,_mm256_set1_pd(SPV2_ERF_D[i]));
+        dD = ndD;
+    }
+    __m256d r  = _mm256_div_pd(P,D);
+    __m256d hp = _mm256_add_pd(r,
+        _mm256_div_pd(_mm256_mul_pd(_mm256_add_pd(y,y),
+            _mm256_sub_pd(_mm256_mul_pd(dP,D),_mm256_mul_pd(P,dD))),
+            _mm256_mul_pd(D,D)));
+    __m256d h  = _mm256_mul_pd(uc,r);
+    __m256d g  = _mm256_add_pd(_mm256_mul_pd(half,_mm256_add_pd(one,h)),
+                              _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(half,vx),c),hp));
+    g = _mm256_blendv_pd(g, one, _mm256_cmp_pd(u,lim,_CMP_GT_OQ));
+    g = _mm256_blendv_pd(g, zero,_mm256_cmp_pd(u,_mm256_sub_pd(zero,lim),_CMP_LT_OQ));
+    return g;
+}
+
+/* Sous ce seuil le fork/join OpenMP (~dizaines-100 us) coute plus que le
+   travail : mesure dans examples/bench_audit.py (plateau ns/elt a petit n). */
+#define SPUR_OMP_MIN 16384
+
 void spur_batch_gelu_backward(const double* dY,const double* x,double* dX,
                               long long n){
-    #pragma omp parallel for schedule(static)
-    for(long long i=0;i<n;i++) dX[i]=dY[i]*gelu_erf_grad_d(x[i]);
+    long long vec=n&~3LL;
+    #pragma omp parallel for schedule(static) if(n>SPUR_OMP_MIN)
+    for(long long i=0;i<vec;i+=4)
+        _mm256_storeu_pd(dX+i,_mm256_mul_pd(_mm256_loadu_pd(dY+i),
+                                           gelu_erf_grad_v(_mm256_loadu_pd(x+i))));
+    for(long long i=vec;i<n;i++) dX[i]=dY[i]*gelu_erf_grad_d(x[i]);
 }
 
 /* ================= BACKWARD erf / tanh / sigmoid ==========================
@@ -1144,9 +1192,48 @@ void spur_matmul_nt_gelu_f32(const float* A,const float* B,
     }
 }
 
+/* Meme derivee en f32 natif (avant : conversion f64 par element + scalaire). */
+static inline __m256 gelu_erf_grad_v_ps(__m256 vx){
+    const __m256 c   = _mm256_set1_ps(0.7071067811865476f);
+    const __m256 half= _mm256_set1_ps(0.5f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 lim = _mm256_set1_ps(3.5f);
+    const __m256 zero= _mm256_setzero_ps();
+    __m256 u = _mm256_mul_ps(vx,c);
+    __m256 uc= _mm256_min_ps(lim,_mm256_max_ps(_mm256_sub_ps(zero,lim),u));
+    __m256 y = _mm256_mul_ps(uc,uc);
+    __m256 P = _mm256_set1_ps((float)SPV2_ERF_N[4]), dP = zero;
+    for(int i=3;i>=0;i--){
+        __m256 ndP = _mm256_fmadd_ps(dP,y,P);
+        P = _mm256_fmadd_ps(P,y,_mm256_set1_ps((float)SPV2_ERF_N[i]));
+        dP = ndP;
+    }
+    __m256 D = _mm256_set1_ps((float)SPV2_ERF_D[5]), dD = zero;
+    for(int i=4;i>=0;i--){
+        __m256 ndD = _mm256_fmadd_ps(dD,y,D);
+        D = _mm256_fmadd_ps(D,y,_mm256_set1_ps((float)SPV2_ERF_D[i]));
+        dD = ndD;
+    }
+    __m256 r  = _mm256_div_ps(P,D);
+    __m256 hp = _mm256_add_ps(r,
+        _mm256_div_ps(_mm256_mul_ps(_mm256_add_ps(y,y),
+            _mm256_sub_ps(_mm256_mul_ps(dP,D),_mm256_mul_ps(P,dD))),
+            _mm256_mul_ps(D,D)));
+    __m256 h  = _mm256_mul_ps(uc,r);
+    __m256 g  = _mm256_add_ps(_mm256_mul_ps(half,_mm256_add_ps(one,h)),
+                             _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(half,vx),c),hp));
+    g = _mm256_blendv_ps(g, one, _mm256_cmp_ps(u,lim,_CMP_GT_OQ));
+    g = _mm256_blendv_ps(g, zero,_mm256_cmp_ps(u,_mm256_sub_ps(zero,lim),_CMP_LT_OQ));
+    return g;
+}
+
 void spur_batch_gelu_backward_f32(const float* dY,const float* x,float* dX,
                                   long long n){
-    #pragma omp parallel for schedule(static)
-    for(long long i=0;i<n;i++)
+    long long vec=n&~7LL;
+    #pragma omp parallel for schedule(static) if(n>SPUR_OMP_MIN)
+    for(long long i=0;i<vec;i+=8)
+        _mm256_storeu_ps(dX+i,_mm256_mul_ps(_mm256_loadu_ps(dY+i),
+                                           gelu_erf_grad_v_ps(_mm256_loadu_ps(x+i))));
+    for(long long i=vec;i<n;i++)
         dX[i]=(float)((double)dY[i]*gelu_erf_grad_d((double)x[i]));
 }

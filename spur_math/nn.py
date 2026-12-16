@@ -31,7 +31,7 @@ class SpearMLP:
             T = matmul_nt(H, W) + b
             pres.append(T)
             if i < L - 1:
-                H = gelu_erf(T)
+                H = gelu_erf(T).astype(self.dtype, copy=False)  # noyau f64 : reste en f32
                 acts.append(H)
             else:
                 H = T
