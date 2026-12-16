@@ -39,6 +39,13 @@ import subprocess
 import sys
 import tempfile
 
+# Forcer AVX-512 sur un CPU qui ne le supporte pas execute des instructions
+# illegales (SIGILL du process enfant) : ces deux tests n'ont de sens que sur
+# du materiel AVX-512. La CI du repo tourne sur des runners sans AVX-512.
+requires_avx512 = pytest.mark.skipif(
+    not sm._cpu_has_avx512(),
+    reason="CPU sans AVX-512 : SPUR_FORCE_AVX512 provoquerait SIGILL")
+
 _CHILD = r"""
 import sys, numpy as np, spur_math as sm
 m,k,n = map(int, sys.argv[1:4])
@@ -61,6 +68,7 @@ def _run_mode(env_key, m, k, n, out):
     return np.load(out)
 
 
+@requires_avx512
 @pytest.mark.parametrize("m,k,n", [(40, 600, 300), (33, 257, 17), (8, 16, 16)])
 def test_matmul_nt_f32_avx512_eq_avx2(m, k, n):
     with tempfile.TemporaryDirectory() as d:
@@ -80,6 +88,7 @@ np.save(sys.argv[5], sm.matmul_nt_gelu(A,B,bias))
 """
 
 
+@requires_avx512
 @pytest.mark.parametrize("m,k,n,bias", [(40, 600, 300, 1), (33, 257, 17, 0),
                                          (8, 16, 16, 1), (9, 768, 37, 1)])
 def test_matmul_nt_gelu_f32_avx512_eq_avx2(m, k, n, bias):

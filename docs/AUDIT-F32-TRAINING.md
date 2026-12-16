@@ -52,28 +52,52 @@ Sous le seuil : exécution séquentielle du même code.
 
 ## Mesures
 
-Machine locale (bruitée : 2 cœurs, charge 100 %, écarts de ±2x entre runs) :
-
-| Mesure | Avant | Après |
-|---|---|---|
-| dtype activations MLP f32 | [f32, f64] | [f32, f32] |
-| `gelu_backward` f32 n=8192 | 471 us (scalaire) | 239 us |
-| `train_step` [64,128,10] b=64 | 5.6-24 ms (instable) | 4.3 ms |
-
-CI (`bench-ab`, runner ubuntu partagé, à compléter après le run) :
+CI (`bench-ab`, même runner ubuntu partagé, même job, min-of-N) :
 
 | Mesure | master | branche |
 |---|---|---|
-| à remplir | | |
+| dtype activations MLP f32 | [f32, f64] | [f32, f32] |
+| `train_step` [64,128,10] b=64 | 0.31 ms | 0.27 ms |
+| `train_step` [64,128,10] b=256 | 1.01 ms | 0.99 ms |
+| `gelu_backward` f32 n=8192 | 37.2 us | 20.4 us |
+| `gelu_backward` f64 n=8192 | 37.0 us | 21.8 us |
+| `gelu_backward` f32 n=256 | 12.6 us | 7.8 us |
+| `gelu_backward` f32 n=16384 | 61.9 us | 21.4 us |
+| `gelu_backward` f32 n=65536 | 210.4 us | 43.7 us |
+| `gelu_erf` n=8192 | 21.4 us | 16.0 us |
+| `gelu_erf` n=65536 | 102.3 us | 102.4 us |
+
+Lecture honnête : le gain sur `train_step` de ce petit MLP est modeste (13 % à
+b=64, 2 % à b=256) car le pas est dominé par les GEMM et l'overhead Python ; le
+correctif f32 compte surtout à plus grande largeur/lot (f64 = moitié de la
+largeur SIMD et double bande passante). Le backward vectorisé gagne 38-52 % sur
+tous les n, et ~79 % à n=65536. À n=65536 `gelu_erf` ne gagne rien (régime
+parallèle des deux côtés) : le seuil ne fait que retirer l'overhead sous 16k.
+
+## Constat 4 : les tests AVX-512 tuaient le process au lieu de skipper
+
+`test_matmul_f32_tail.py` force `SPUR_FORCE_AVX512` dans un process enfant sans
+vérifier que le CPU supporte AVX-512 : SIGILL sur tout matériel sans AVX-512
+(runners GitHub compris - la CI du repo les ignore en ne lançant qu'un
+sous-ensemble des tests, mon job `suite` complet les a exposés).
+
+Correctif : export C `spur_cpu_has_avx512()` (capacité matérielle, indépendante
+de la variable d'environnement), liaison Python `_cpu_has_avx512`, et
+`pytest.mark.skipif` sur les deux tests. Sur matériel AVX-512, ils tournent
+toujours ; ailleurs ils sont signalés comme sautés, pas comme crash.
 
 ## Risques résiduels
 
-- Les tests AVX-512 ne sont pas exécutables sur cette machine (CPU sans
-  AVX-512) ; le chemin AVX-512 reste couvert par la CI du repo sur matériel
-  compatible.
+- Les tests AVX-512 sont sautés sur cette machine et sur les runners CI
+  actuels (CPU sans AVX-512) ; ils ne tournent que sur matériel compatible.
 - La variante f32 du backward diffère de l'ancienne (qui calculait en double)
   de ~2e-7 relatif : négligeable pour l'entraînement, vérifié par les tests.
 - Les runners GitHub sont partagés : les chiffres du bench A/B valent en
   comparaison relative master/branche mesurée dans le même job, pas en absolu.
 - Seuil `SPUR_OMP_MIN` = constante unique : si un noyau change de coût par
   élément, remesurer avec `examples/bench_audit.py`.
+- Défaut connexe observé hors périmètre : `python build_package.py` sur Windows
+  ne copie pas les runtimes MinGW (libgomp, libgcc, libwinpthread) à côté du
+  DLL alors que la CI le fait à la main ; sur une machine qui n'a pas le bin de
+  MinGW dans le cache du loader, l'import échoue. Piste : les copier dans
+  `compile_native()`.

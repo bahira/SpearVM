@@ -854,6 +854,9 @@ void spur_batch_gelu_f32(const float* x,float* out,long long n){
    Un seul packing sert a tous les blocs kb/jb (les bornes jb sont multiples de 32). */
 #define NR32 32
 int spur_avx512_active(void){ return spur_use_avx512(1) ? 1 : 0; }
+/* Capacite materielle, independante de SPUR_FORCE_AVX512 (les tests qui forcent
+   le chemin AVX-512 doivent skipper sur un CPU qui ne peut pas l'executer). */
+int spur_cpu_has_avx512(void){ return spur_cpu_avx512(); }
 
 float* spur_pack_nt_f32(const float* B,long long n,long long k){
     long long npan=(n+NR32-1)/NR32;
