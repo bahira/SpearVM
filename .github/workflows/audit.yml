@@ -74,3 +74,7 @@ jobs:
       - name: Speculative decoding bench (acceptance + speedup)
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_spec.py
+
+      - name: Linear vs softmax quality + speed bench
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_hybrid.py

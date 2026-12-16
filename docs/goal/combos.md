@@ -57,14 +57,18 @@ off. The machinery is exact and reusable; the upgrade path is a better draft
 (train longer, or MTP heads sharing the target's embeddings) and a more
 expensive target (longer ctx, where one target pass is worth more).
 
-## C4. Hybrid linear/softmax GPT (7:1) with quality measurement
+## C4. Linear/softmax attention A/B in MiniGPT  [IN PROGRESS - on CI]
 
-Ingredients: MiniMax's hybrid layout, C2, MiniGPT training loop.
+Ingredients: MiniMax's hybrid lesson, C2, MiniGPT training loop.
 Novelty: low-medium (MiniMax did it at scale); the honest local question is
-whether the crossover and the quality cost reproduce on a 0.1M-param char LM.
-Feasibility: needs C2 integrated as a layer type in MiniGPT.
-Verification: train both variants on the same corpus/seed/steps, compare
-loss and decode speed at T >= 1k - the MiniMax "reversal" lesson applied.
+whether the quality cost reproduces on a 0.1M-param char LM.
+Feasibility: `attn="linear"` is now a MiniGPT option (forward, exact
+backward, checkpoint, generate all handle it); the 7:1 *hybrid* itself needs
+a multi-layer stack that MiniGPT does not have yet.
+Verification: `test_gradcheck_f64[linear]` passes at the same 1e-6 threshold
+as softmax; `examples/bench_hybrid.py` (Audit CI) trains both variants with
+identical corpus, seed, batch order and steps - 2 seeds - and times one
+forward at T=512. Quality numbers pending CI.
 
 ## C5. PHOTON-lite hierarchy on MiniGPT
 
@@ -87,14 +91,18 @@ Feasibility: down/up projections around the existing cache; the kernel work
 is a small GEMM.
 Verification: cache bytes vs logits error at several ranks, decode speed.
 
-## C7. Exact exponent-bucket accumulation as a deterministic reduction
+## C7. Exact exponent-bucket accumulation as a deterministic reduction  [DONE]
 
 Ingredients: kernel-forge K8 (measured there: 24 distinct naive sums vs 1
-exact over 50 orderings).
-Novelty: low (known trick), but ~15 lines and it makes every benchmark
-reproducible bit-for-bit.
-Feasibility: trivial in numpy.
-Verification: equality with the rational sum and order independence.
+exact over 50 orderings), xeno's Freivalds/certificate ideas.
+Novelty: low (known trick), but it is the reference every benchmark needs.
+Feasibility: done in `spur_math/exact.py` - `exact_sum`/`exact_dot` (bucket
+by exponent, Fraction combination), `freivalds_verify` over F_{2^61-1}, and
+`audit_matmul` (exact audit of a float product, normalized by eps*sum|ab|).
+Verification: `tests/test_exact.py` - [1e16, 1, -1e16, 1] sums to 2 in any
+order while naive gives 1.0 or 0.0; 50 permutations agree with fsum;
+Freivalds accepts a true product and catches a 1-entry corruption; the audit
+scores O(1) on a correct product and >1e6 on a corrupted entry.
 
 ## C8. Bernstein certificate for the shipped GELU kernel
 

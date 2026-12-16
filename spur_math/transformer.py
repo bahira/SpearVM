@@ -19,6 +19,8 @@ import numpy as np
 
 from . import (adam_update, gelu_backward, gelu_erf, layernorm, matmul_nt,
                matmul_nt_gelu_train, softmax)
+from .linear_attn import linear_attn as _linear_attn
+from .linear_attn import linear_attn_backward as _linear_attn_backward
 
 
 def _contig(a):
@@ -43,11 +45,13 @@ def _ln_backward(dy, x, g, eps):
 
 class MiniGPT:
     def __init__(self, vocab, ctx=32, d=64, heads=2, hidden=128, seed=0,
-                 dtype=np.float32):
+                 dtype=np.float32, attn="softmax"):
         assert d % heads == 0
+        assert attn in ("softmax", "linear"), attn
         self.vocab, self.ctx, self.d = vocab, ctx, d
         self.heads, self.h, self.dh = heads, heads, d // heads
         self.hidden = hidden
+        self.attn = attn
         self.scale = 1.0 / np.sqrt(self.dh)
         self.dtype = np.dtype(dtype)
         self.eps = 1e-5
@@ -122,7 +126,12 @@ class MiniGPT:
             k = np.concatenate([kv["k"], k], axis=1)
             v = np.concatenate([kv["v"], v], axis=1)
 
-        concat, probs = self._attn(q, k, v, t_past, keep_probs=kv is None)
+        if self.attn == "linear":
+            assert kv is None, ("linear attention has no kv cache here "
+                                "(its constant-state cache is not implemented)")
+            concat, probs = _linear_attn(q, k, v), None
+        else:
+            concat, probs = self._attn(q, k, v, t_past, keep_probs=kv is None)
         if kv is not None:
             kv["k"], kv["v"], kv["pos"] = k, v, t_past + T
 
@@ -199,19 +208,23 @@ class MiniGPT:
         dconcat = matmul_nt(dattn, _contig(p["Wo"].T)).reshape(B, T, self.h, self.dh)
 
         # per-head attention
-        dq = np.zeros((B, T, self.h, self.dh), self.dtype)
-        dk = np.zeros_like(dq)
-        dv = np.zeros_like(dq)
-        for b in range(B):
-            for hh in range(self.h):
-                pb = c["probs"][b, hh]
-                do = dconcat[b, :, hh]
-                dp = matmul_nt(do, c["v"][b, :, hh])           # dO . V^T
-                ds = pb * (dp - (dp * pb).sum(-1, keepdims=True))
-                ds = ds * self.scale
-                dq[b, :, hh] = matmul_nt(ds, _contig(c["k"][b, :, hh].T))
-                dk[b, :, hh] = matmul_nt(_contig(ds.T), _contig(c["q"][b, :, hh].T))
-                dv[b, :, hh] = matmul_nt(_contig(pb.T), _contig(do.T))
+        if self.attn == "linear":
+            dq, dk, dv = _linear_attn_backward(c["q"], c["k"], c["v"],
+                                              c["concat"], dconcat)
+        else:
+            dq = np.zeros((B, T, self.h, self.dh), self.dtype)
+            dk = np.zeros_like(dq)
+            dv = np.zeros_like(dq)
+            for b in range(B):
+                for hh in range(self.h):
+                    pb = c["probs"][b, hh]
+                    do = dconcat[b, :, hh]
+                    dp = matmul_nt(do, c["v"][b, :, hh])           # dO . V^T
+                    ds = pb * (dp - (dp * pb).sum(-1, keepdims=True))
+                    ds = ds * self.scale
+                    dq[b, :, hh] = matmul_nt(ds, _contig(c["k"][b, :, hh].T))
+                    dk[b, :, hh] = matmul_nt(_contig(ds.T), _contig(c["q"][b, :, hh].T))
+                    dv[b, :, hh] = matmul_nt(_contig(pb.T), _contig(do.T))
         dqf, dkf, dvf = dq.reshape(-1, d), dk.reshape(-1, d), dv.reshape(-1, d)
         x1f = _contig(c["x1"].reshape(-1, d).T)
         g["Wq"] = matmul_nt(_contig(dqf.T), x1f)
@@ -251,6 +264,7 @@ class MiniGPT:
         idx = {ch: i for i, ch in enumerate(self.chars)}
         hist = [idx.get(ch, 0) for ch in seed_text[-self.ctx:]] or [0]
         out = list(seed_text)
+        use_cache = use_cache and self.attn == "softmax"  # linear: no kv cache
         kv = {"pos": 0, "k": None, "v": None} if use_cache else None
         logits = self._forward(np.asarray([hist]), kv=kv)[0][-1]
         for _ in range(n_tokens):
@@ -270,7 +284,7 @@ class MiniGPT:
     def config(self):
         return {"vocab": self.vocab, "ctx": self.ctx, "d": self.d,
                 "heads": self.heads, "hidden": self.hidden,
-                "dtype": self.dtype.name}
+                "dtype": self.dtype.name, "attn": self.attn}
 
     def save(self, path):
         np.savez(path, config=np.array(json.dumps(self.config())),

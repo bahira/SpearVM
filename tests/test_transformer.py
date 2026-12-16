@@ -7,9 +7,11 @@ import spur_math as sm
 from spur_math.transformer import Adam, MiniGPT, train_step
 
 
-def test_gradcheck_f64():
+@pytest.mark.parametrize("attn", ["softmax", "linear"])
+def test_gradcheck_f64(attn):
     rng = np.random.default_rng(0)
-    m = MiniGPT(vocab=7, ctx=5, d=6, heads=2, hidden=9, seed=1, dtype=np.float64)
+    m = MiniGPT(vocab=7, ctx=5, d=6, heads=2, hidden=9, seed=1, dtype=np.float64,
+                attn=attn)
     idx = rng.integers(0, 7, (3, 5))
     y = rng.integers(0, 7, (3, 5))
     _, g = m.loss_and_grads(idx, y)
