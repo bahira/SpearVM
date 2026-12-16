@@ -1,0 +1,80 @@
+# Mapping - ecosystem techniques -> SpearVM bricks
+
+Milestone M2. Status "has" means the brick exists in this repo today (file
+cited); "partial" means an ingredient exists; "missing" means nothing does.
+
+## What SpearVM has today (the bricks)
+
+- `src/spur_kernels.c`: AVX2+FMA f32 / scalar f64 GEMM (`matmul`, `matmul_nt`),
+  fused GEMM+GELU (inference and training variants), GELU erf + backward,
+  row softmax, layernorm, Adam, with runtime AVX-512 dispatch and OpenMP
+  above `SPUR_OMP_MIN` elements.
+- `spur_math/nn.py`, `transformer.py`: SpearMLP, MiniGPT (attention, CE loss,
+  exact hand-written backward, gradcheck 1.8e-7), Adam, KV cache for
+  incremental decoding (this GOAL), `.npz` checkpoints.
+- `spur_math/autodiff.py` (reverse-mode tape), `spur_math/linalg.py`,
+  `spur_math/sparse.py`, `spur_jit` (runtime code generation via `src/spur_posix.c`).
+- XENO compression lives in its own repo (surveyed separately) - SpearVM itself
+  has no bf16/fp16 path (no avx512_bf16 hardware to verify it).
+
+## DeepSeek
+
+| Technique | SpearVM brick | Status | Note |
+|---|---|---|---|
+| MLA (latent KV cache) | KV cache (new) | partial | cache exists; the low-rank latent compression is missing - a natural next kernel |
+| MTP (multi-token prediction) | MiniGPT head | missing | draft heads could double as a speculative-decoding draft (see combos) |
+| MoE + aux-free balancing | - | missing | out of CPU scope for now (routing kernel + gather/scatter) |
+| DSA sparse attention | - | missing | block selection needs a top-k kernel |
+
+## MiniMax
+
+| Technique | SpearVM brick | Status | Note |
+|---|---|---|---|
+| Lightning (linear) attention | matmul kernels | partial | pure mul/add/div: implementable on top of the existing GEMM + a cumsum |
+| Hybrid 7:1 linear/softmax | MiniGPT layers | missing | only meaningful once linear attention exists |
+| Reversal lesson (M2 = full attention) | - | note | any linear-attention port must measure quality, not just speed |
+
+## Fujitsu PHOTON
+
+| Technique | SpearVM brick | Status | Note |
+|---|---|---|---|
+| Chunk hierarchy (encoder/decoder) | MiniGPT blocks | missing | multi-resolution latents: a structural change on top of the block |
+| Bounded local attention (R+C-1) | `_attn` with t_past | partial | the offset-mask attention added for the KV cache is exactly the primitive a local window needs |
+| Recursive reconstruction loss | CE loss | missing | three-term loss: next-token + reconstruction + next-context |
+
+## kernel-forge (survey-forge-arch.md)
+
+| Technique | SpearVM brick | Status | Note |
+|---|---|---|---|
+| Three-semantics VM (float/exact/interval) | `spur_jit` + `autodiff` | partial | the JIT runs float code; exact rational and interval backends are missing |
+| Bernstein-hull certificate | - | missing | pure rational arithmetic; needs an interval library first |
+| Exact rational intervals + series enclosures | - | missing | reference semantics for the certified path |
+| Certified degree search + error propagation | - | missing | depends on the two above |
+| Pointwise parity audit | kernel parity tests | has | `tests/test_transformer.py::test_kernels_match_numpy` is the same idea (now rounding-level) |
+| Exponent-bucket exact accumulation | numpy sums | missing | ~15 lines, gives order-free reproducible reductions |
+
+## speararchitecture (survey-forge-arch.md)
+
+| Technique | SpearVM brick | Status | Note |
+|---|---|---|---|
+| Rational-sqrt SiLU/GELU (no exp/erf) | `gelu_erf` kernel | partial | a second GELU form; needs a sqrt kernel in the ISA (trivial) |
+| Algebraic Phi (CDF without erf) | - | missing | same shape as above |
+| Softplus Pade, softsign gate | - | missing | cheap activations |
+| Exact O(n) Wasserstein-1 | - | missing | one line, exact by identity |
+| Linear attention O(N) + variants | matmul | partial | see MiniMax row - same operator |
+| Falsification ledger | `docs/goal/` itself | has | this GOAL run follows the same discipline |
+| Hall-of-Fame audit harness | kernel parity tests | partial | a generic "implement the claim verbatim and measure" harness is missing |
+| Interleaved timing / multi-seed | bench scripts | partial | `examples/bench_audit.py` A/B is the start |
+| ALU cost model | - | missing | cheap to add to the docs |
+| KV-cache bit-exact parity | `generate(use_cache)` + test | has | `test_kv_cache_matches_full_recompute` |
+
+## Summary
+
+The missing bricks that unlock the most combos, in dependency order:
+1. a linear-attention operator (MiniMax lightning + speararchitecture S5),
+2. exponent-bucket exact accumulation (kernel-forge K8) - tiny, useful for
+   every benchmark,
+3. speculative decoding via draft heads (DeepSeek MTP repurposed),
+4. a local-window attention built on the KV-cache offset mask (PHOTON).
+
+Pending: superspear and xeno rows once their surveys land.

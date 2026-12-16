@@ -66,3 +66,7 @@ jobs:
       - name: KV cache bench (exactness + decode speedup)
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_kv.py
+
+      - name: Linear attention bench (O(N) vs softmax)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_linear_attn.py
