@@ -21,6 +21,19 @@ combinations - measured, not asserted.
   `survey-forge-arch.md` (kernel-forge + speararchitecture, spot-checked: 3
   sampled numbers match their stored files) are done; superspear and xeno
   surveys are running.
-- M4 in progress: KV cache in MiniGPT (bit-exact vs recompute, CI speedup
-  1.06x/1.24x/1.76x/3.00x at ctx 32/64/128/256), pushed on `audit/kv-cache`
-  for the full suite on CI.
+- M3 done: `combos.md` ranked 8 combos (C1-C8), each with novelty,
+  feasibility and verification plan.
+- M4 done (3 measured prototypes):
+  - KV cache in MiniGPT: bit-exact vs recompute (f64 atol 1e-12), CI
+    speedup 1.06-1.11x / 1.24-1.29x / 1.65-1.76x / 3.00-3.32x at ctx
+    32/64/128/256 - branch `audit/kv-cache`.
+  - Linear attention O(N) + exact backward: exact vs the quadratic
+    definition, gradchecked; CI speedup 1.75x / 3.44x / 6.97x / 14.61x /
+    26.76x at T=128..2048 - branch `audit/combo-linear-attn`.
+  - Speculative decoding: output identical to greedy by construction
+    (tested f64 K=1,3,5 and f32), measured acceptance 24/12/6% and speedup
+    0.59x/0.44x/0.29x (K=2/4/8) - a measured NEGATIVE speed result, the
+    machinery is exact but the draft is too weak - branch
+    `audit/combo-specdecode`.
+- M2 in progress: `mapping.md` written for DeepSeek/MiniMax/Photon +
+  kernel-forge + speararchitecture; superspear and xeno rows pending.

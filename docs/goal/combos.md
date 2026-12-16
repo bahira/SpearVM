@@ -37,7 +37,7 @@ materializes T x T, so the crossover is much earlier than the hd=16 theory.
 Caveat: the softmax arm is the numpy reference, not the AVX2 kernel path.
 Quality measurement is C4's job.
 
-## C3. Speculative decoding with an MTP-style draft head  [DONE, measured]
+## C3. Speculative decoding with an MTP-style draft head  [DONE, measured - negative speed result]
 
 Ingredients: DeepSeek MTP (draft heads sharing embedding/output), MiniGPT,
 KV cache (C1).
@@ -47,9 +47,15 @@ acceptance rate is the new part here.
 Feasibility: done - a smaller MiniGPT as draft + greedy acceptance.
 Verification: exactness is proved by construction and asserted - the
 speculative output is identical to plain greedy for K=1,3,5 (f64) and K=3
-(f32) (`tests/test_spec_decode.py`). Acceptance rate and wall-clock speedup
-are measured by `examples/bench_spec.py` on CI (target 120 steps, draft 120
-steps, 48 tokens, K in 2/4/8).
+(f32) (`tests/test_spec_decode.py`). Measured on the ubuntu CI runner
+(`bench_spec.py`: target d=64 120 steps loss 2.56, draft d=16 120 steps loss
+3.17, 40 tokens): acceptance 24.1% (K=2), 12.0% (K=4), 6.0% (K=8) and
+speedup 0.59x / 0.44x / 0.29x - i.e. speculative decoding is a LOSS with
+this draft. Honest reading: the draft is too weak (acceptance collapses as
+K grows) and the target is too cheap on CPU for the draft overhead to pay
+off. The machinery is exact and reusable; the upgrade path is a better draft
+(train longer, or MTP heads sharing the target's embeddings) and a more
+expensive target (longer ctx, where one target pass is worth more).
 
 ## C4. Hybrid linear/softmax GPT (7:1) with quality measurement
 
