@@ -73,7 +73,9 @@ def test_kernels_match_numpy():
     B = rng.standard_normal((9, 17)).astype(np.float32)
     bias = rng.standard_normal(9).astype(np.float32)
     H, pre = sm.matmul_nt_gelu_train(A, B, bias)
-    assert np.abs(pre - (sm.matmul_nt(A, B) + bias)).max() == 0
+    # rounding-level, not bit-exact: the fused kernel accumulates with FMA
+    # while matmul_nt + bias rounds twice (differs by 1 ulp on some compilers)
+    assert np.abs(pre - (sm.matmul_nt(A, B) + bias)).max() < 1e-5
     assert np.abs(H - sm.matmul_nt_gelu(A, B, bias)).max() < 1e-5
 
 
