@@ -62,3 +62,7 @@ jobs:
       - name: Bench branch
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_audit.py
+
+      - name: KV cache bench (exactness + decode speedup)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_kv.py

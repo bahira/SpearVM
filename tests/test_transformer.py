@@ -27,6 +27,18 @@ def test_gradcheck_f64():
             assert abs(num - gflat[i]) < 1e-6, (name, int(i), num, gflat[i])
 
 
+def test_kv_cache_matches_full_recompute():
+    """Incremental decoding with the cache must reproduce the full forward."""
+    rng = np.random.default_rng(0)
+    m = MiniGPT(vocab=9, ctx=8, d=8, heads=2, hidden=12, seed=1, dtype=np.float64)
+    idx = rng.integers(0, 9, (1, 8))
+    full = m._forward(idx)[0]
+    kv = {"pos": 0, "k": None, "v": None}
+    inc = np.concatenate([m._forward(idx[:, t:t + 1], kv=kv)[0] for t in range(8)], 0)
+    np.testing.assert_allclose(full, inc, atol=1e-12)
+    assert kv["pos"] == 8
+
+
 def test_kernels_match_numpy():
     rng = np.random.default_rng(1)
     for dt in (np.float32, np.float64):

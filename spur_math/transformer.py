@@ -48,6 +48,7 @@ class MiniGPT:
         self.vocab, self.ctx, self.d = vocab, ctx, d
         self.heads, self.h, self.dh = heads, heads, d // heads
         self.hidden = hidden
+        self.scale = 1.0 / np.sqrt(self.dh)
         self.dtype = np.dtype(dtype)
         self.eps = 1e-5
         self.chars = None
@@ -82,29 +83,48 @@ class MiniGPT:
             self._mask_cache[t] = np.triu(np.ones((t, t), bool), 1)
         return self._mask_cache[t]
 
-    def _forward(self, idx):
-        p, B, T = self.params, idx.shape[0], idx.shape[1]
-        assert T <= self.ctx
-        dt = self.dtype
-        scale = 1.0 / np.sqrt(self.dh)
+    def _attn(self, q, k, v, t_past=0, keep_probs=True):
+        """Causal attention of (B, T, h, dh) queries over (B, T_all, h, dh)
+        keys/values. Position t_past+i may attend to j <= t_past+i.
+        Returns (out (B, T, h, dh), probs (B, h, T, T_all) or None)."""
+        B, T, h, dh = q.shape
+        T_all = k.shape[1]
+        out = np.empty((B, T, h, dh), self.dtype)
+        probs = np.empty((B, h, T, T_all), self.dtype) if keep_probs else None
+        rows = np.arange(T)[:, None] + t_past
+        cols = np.arange(T_all)[None, :]
+        future = cols > rows
+        for b in range(B):
+            for hh in range(h):
+                s = matmul_nt(q[b, :, hh], k[b, :, hh]) * self.scale  # (T, T_all)
+                s[future] = -1e30
+                pb = softmax(s)
+                if keep_probs:
+                    probs[b, hh] = pb
+                out[b, :, hh] = matmul_nt(pb, _contig(v[b, :, hh].T))
+        return out, probs
 
-        x = p["tok_emb"][idx] + p["pos_emb"][:T]           # (B, T, d)
+    def _forward(self, idx, kv=None):
+        """kv: inference cache {pos, k, v} - when given, only the new tokens
+        are processed and the cache is extended in place (no training cache)."""
+        p, B, T = self.params, idx.shape[0], idx.shape[1]
+        t_past = 0 if kv is None else kv["pos"]
+        assert t_past + T <= self.ctx
+        dt = self.dtype
+
+        x = p["tok_emb"][idx] + p["pos_emb"][t_past:t_past + T]   # (B, T, d)
         x1 = layernorm(x.reshape(-1, self.d), p["ln1_g"], p["ln1_b"], self.eps).reshape(B, T, self.d)
 
         q = matmul_nt(x1.reshape(-1, self.d), p["Wq"]).reshape(B, T, self.h, self.dh)
         k = matmul_nt(x1.reshape(-1, self.d), p["Wk"]).reshape(B, T, self.h, self.dh)
         v = matmul_nt(x1.reshape(-1, self.d), p["Wv"]).reshape(B, T, self.h, self.dh)
+        if kv is not None and t_past:
+            k = np.concatenate([kv["k"], k], axis=1)
+            v = np.concatenate([kv["v"], v], axis=1)
 
-        probs = np.empty((B, self.h, T, T), dt)
-        concat = np.empty((B, T, self.h, self.dh), dt)
-        mask = self._mask(T)
-        for b in range(B):
-            for hh in range(self.h):
-                s = matmul_nt(q[b, :, hh], k[b, :, hh]) * scale   # (T, T)
-                s[mask] = -1e30
-                pb = softmax(s)
-                probs[b, hh] = pb
-                concat[b, :, hh] = matmul_nt(pb, _contig(v[b, :, hh].T))
+        concat, probs = self._attn(q, k, v, t_past, keep_probs=kv is None)
+        if kv is not None:
+            kv["k"], kv["v"], kv["pos"] = k, v, t_past + T
 
         attn = matmul_nt(concat.reshape(-1, self.d), p["Wo"]).reshape(B, T, self.d)
         x2 = x + attn
@@ -119,9 +139,11 @@ class MiniGPT:
         x3n = layernorm(x3.reshape(-1, self.d), p["lnf_g"], p["lnf_b"], self.eps)
 
         logits = matmul_nt(x3n, p["Wout"]) + p["bout"]   # (B*T, V)
+        if kv is not None:
+            return logits, None
         cache = dict(idx=idx, x=x, x1=x1, q=q, k=k, v=v, probs=probs,
                      concat=concat, attn=attn, x2=x2, x2n=x2n, ffn=ffn,
-                     pre=pre, x3=x3, x3n=x3n, logits=logits, scale=scale)
+                     pre=pre, x3=x3, x3n=x3n, logits=logits)
         return logits, cache
 
     def predict_logits(self, idx):
@@ -186,7 +208,7 @@ class MiniGPT:
                 do = dconcat[b, :, hh]
                 dp = matmul_nt(do, c["v"][b, :, hh])           # dO . V^T
                 ds = pb * (dp - (dp * pb).sum(-1, keepdims=True))
-                ds = ds * c["scale"]
+                ds = ds * self.scale
                 dq[b, :, hh] = matmul_nt(ds, _contig(c["k"][b, :, hh].T))
                 dk[b, :, hh] = matmul_nt(_contig(ds.T), _contig(c["q"][b, :, hh].T))
                 dv[b, :, hh] = matmul_nt(_contig(pb.T), _contig(do.T))
@@ -213,20 +235,35 @@ class MiniGPT:
         return loss, g
 
     # ---- inference ----------------------------------------------------------
-    def generate(self, seed_text, n_tokens=120, temperature=0.8, seed=0):
+    def _sample(self, logits, temperature, rng):
+        logits = logits.astype(np.float64) / temperature
+        pr = np.exp(logits - logits.max())
+        pr /= pr.sum()
+        return int(rng.choice(self.vocab, p=pr))
+
+    def generate(self, seed_text, n_tokens=120, temperature=0.8, seed=0, use_cache=True):
+        """Sample n_tokens chars over a sliding window of at most ctx tokens.
+        With use_cache each step only processes the newest token against the
+        cached keys/values while the window still grows; once it slides,
+        absolute positions are stale and the prefix is recomputed per step."""
         assert self.chars is not None, "vocabulary unknown: set model.chars first"
         rng = np.random.default_rng(seed)
         idx = {ch: i for i, ch in enumerate(self.chars)}
-        hist = [idx.get(ch, 0) for ch in (seed_text + "\n" * self.ctx)[-self.ctx:]]
+        hist = [idx.get(ch, 0) for ch in seed_text[-self.ctx:]] or [0]
         out = list(seed_text)
+        kv = {"pos": 0, "k": None, "v": None} if use_cache else None
+        logits = self._forward(np.asarray([hist]), kv=kv)[0][-1]
         for _ in range(n_tokens):
-            logits = self._forward(np.asarray([hist]))[0][-1].astype(np.float64)
-            logits = logits / temperature
-            pr = np.exp(logits - logits.max())
-            pr /= pr.sum()
-            tok = int(rng.choice(self.vocab, p=pr))
+            tok = self._sample(logits, temperature, rng)
             out.append(self.chars[tok])
-            hist = (hist + [tok])[-self.ctx:]
+            hist.append(tok)
+            if len(hist) > self.ctx:
+                hist.pop(0)
+                kv = None      # window slid: cached absolute positions are stale
+            if kv is not None:
+                logits = self._forward(np.asarray([[tok]]), kv=kv)[0][-1]
+            else:
+                logits = self._forward(np.asarray([hist]))[0][-1]
         return "".join(out)
 
     # ---- checkpoints --------------------------------------------------------
