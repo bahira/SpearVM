@@ -68,6 +68,25 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 | ALU cost model | - | missing | cheap to add to the docs |
 | KV-cache bit-exact parity | `generate(use_cache)` + test | has | `test_kv_cache_matches_full_recompute` |
 
+## xeno (survey-xeno.md)
+
+| Technique | SpearVM brick | Status | Note |
+|---|---|---|---|
+| XENO-BF16 v3 adaptive block codec | - | missing | weight codec lives in xeno; SpearVM has no bf16 path |
+| Zero-aware tANS-11 exponent-plane tier | - | missing | entropy coder, GPR-only decode, 8 KiB L1 table |
+| v7/v7e per-block router + `.xnt` container | - | missing | random-access blocks, mmap-friendly |
+| XPv4 exact dual-bound page search | - | missing | exact top-k skeleton with outward-rounded bounds |
+| INT8 pre-filter + exact re-rank | matmul kernels | partial | no search layer to plug it into |
+| XPv4Mmap out-of-core index | - | missing | tiny resident table + OS-mapped bulk |
+| Lazy-decode VFS (LD_PRELOAD / uffd / IAT) | - | missing | OS plumbing, only for transparent use |
+| Certified tier pruning | - | missing | lossy fast path with an exact error bound |
+| Freivalds over F_{2^61-1} | - | missing | cheap principled verification of a fast kernel |
+| Exact bucket accumulation (Kulisch, BF16 GEMV) | kernel-forge K8 idea | partial | same primitive as K8; measured 0.04x speed there |
+| Lean 4 proofs of kernel invariants | - | missing | the 5-10 algebraic facts each kernel assumes |
+| CUDA kernels (Top7, dp4a exact, XPv4) | - | n/a | SpearVM is a CPU project |
+| Orthonormal FWHT | - | missing | O(d log d) structured rotation |
+| Micro-arch findings (NT stores, register blocking) | f32 audit | has | same "measure, don't assume" discipline |
+
 ## Summary
 
 The missing bricks that unlock the most combos, in dependency order:
@@ -77,4 +96,4 @@ The missing bricks that unlock the most combos, in dependency order:
 3. speculative decoding via draft heads (DeepSeek MTP repurposed),
 4. a local-window attention built on the KV-cache offset mask (PHOTON).
 
-Pending: superspear and xeno rows once their surveys land.
+Pending: superspear rows once its survey lands.
