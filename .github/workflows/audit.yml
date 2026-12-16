@@ -70,3 +70,7 @@ jobs:
       - name: Linear attention bench (O(N) vs softmax)
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_linear_attn.py
+
+      - name: Speculative decoding bench (acceptance + speedup)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_spec.py
