@@ -54,8 +54,8 @@ static int spur_use_avx512(int prefers_512){
     }
 }
 
-/* Sous ce seuil le fork/join OpenMP (~dizaines-100 us) coute plus que le
-   travail : mesure dans examples/bench_audit.py (plateau ns/elt a petit n). */
+/* Below this size the OpenMP fork/join (tens to ~100 us) costs more than the
+   work itself: measured in examples/bench_audit.py (flat ns/elt at small n). */
 #define SPUR_OMP_MIN 16384
 
 #ifdef SPIR_HAS_TARGET_ATTR
@@ -699,8 +699,9 @@ static inline double gelu_erf_grad_d(double x){
     return 0.5*(1.0+h)+0.5*x*c*hp;
 }
 
-/* Meme derivee, 4 lanes AVX2 : Horner + derivee de Horner vectoriels,
-   clamp |u|<=3.5, saturation identique au scalaire (u>3.5 -> 1, u<-3.5 -> 0). */
+/* Same derivative, 4 AVX2 lanes: vector Horner plus Horner derivative,
+   clamp |u|<=3.5, saturation identical to the scalar version
+   (u>3.5 -> 1, u<-3.5 -> 0). */
 static inline __m256d gelu_erf_grad_v(__m256d vx){
     const __m256d c   = _mm256_set1_pd(0.7071067811865476);
     const __m256d half= _mm256_set1_pd(0.5);
@@ -734,10 +735,6 @@ static inline __m256d gelu_erf_grad_v(__m256d vx){
     g = _mm256_blendv_pd(g, zero,_mm256_cmp_pd(u,_mm256_sub_pd(zero,lim),_CMP_LT_OQ));
     return g;
 }
-
-/* Sous ce seuil le fork/join OpenMP (~dizaines-100 us) coute plus que le
-   travail : mesure dans examples/bench_audit.py (plateau ns/elt a petit n). */
-#define SPUR_OMP_MIN 16384
 
 void spur_batch_gelu_backward(const double* dY,const double* x,double* dX,
                               long long n){
@@ -854,8 +851,8 @@ void spur_batch_gelu_f32(const float* x,float* out,long long n){
    Un seul packing sert a tous les blocs kb/jb (les bornes jb sont multiples de 32). */
 #define NR32 32
 int spur_avx512_active(void){ return spur_use_avx512(1) ? 1 : 0; }
-/* Capacite materielle, independante de SPUR_FORCE_AVX512 (les tests qui forcent
-   le chemin AVX-512 doivent skipper sur un CPU qui ne peut pas l'executer). */
+/* Hardware capability, independent of SPUR_FORCE_AVX512 (tests that force the
+   AVX-512 path must skip on CPUs that cannot execute it). */
 int spur_cpu_has_avx512(void){ return spur_cpu_avx512(); }
 
 float* spur_pack_nt_f32(const float* B,long long n,long long k){
@@ -1195,7 +1192,7 @@ void spur_matmul_nt_gelu_f32(const float* A,const float* B,
     }
 }
 
-/* Meme derivee en f32 natif (avant : conversion f64 par element + scalaire). */
+/* Same derivative in native f32 (previously: per-element f64 conversion). */
 static inline __m256 gelu_erf_grad_v_ps(__m256 vx){
     const __m256 c   = _mm256_set1_ps(0.7071067811865476f);
     const __m256 half= _mm256_set1_ps(0.5f);
@@ -1239,4 +1236,225 @@ void spur_batch_gelu_backward_f32(const float* dY,const float* x,float* dX,
                                            gelu_erf_grad_v_ps(_mm256_loadu_ps(x+i))));
     for(long long i=vec;i<n;i++)
         dX[i]=(float)((double)dY[i]*gelu_erf_grad_d((double)x[i]));
+}
+
+/* ================= TRANSFORMER PRIMITIVES =================================
+   softmax, layernorm, adam and a training GEMM+GELU that keeps the
+   pre-activation. The f32 paths are AVX2+FMA vectorized; the f64 paths are
+   scalar (used by gradchecks, never the hot path).                           */
+
+/* exp(x) for softmax. Range split x = n*ln2 + r, |r| <= ln2/2, Cephes
+   polynomial for exp(r), then 2^n by exponent bits. Max relative error
+   ~1e-7 on [-87.3, 88.7]; outside, exp underflows to 0 / overflows to inf,
+   which softmax never observes (inputs are max-shifted to <= 0). */
+static inline __m256 exp256_ps(__m256 x){
+    const __m256 log2e=_mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi=_mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo=_mm256_set1_ps(-2.12194440e-4f);
+    x=_mm256_min_ps(_mm256_set1_ps(88.7f),_mm256_max_ps(_mm256_set1_ps(-87.3f),x));
+    const __m256 n=_mm256_round_ps(_mm256_mul_ps(x,log2e),
+                                  _MM_FROUND_TO_NEAREST_INT|_MM_FROUND_NO_EXC);
+    __m256 r=_mm256_sub_ps(x,_mm256_mul_ps(n,ln2_hi));
+    r=_mm256_sub_ps(r,_mm256_mul_ps(n,ln2_lo));
+    const __m256 z=_mm256_mul_ps(r,r);
+    __m256 p=_mm256_set1_ps(1.9875691500e-4f);
+    p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(1.3981999507e-3f));
+    p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(8.3334519073e-3f));
+    p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(4.1665795894e-2f));
+    p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(1.6666665459e-1f));
+    p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(5.0000001201e-1f));
+    p=_mm256_fmadd_ps(p,z,r);
+    p=_mm256_add_ps(p,_mm256_set1_ps(1.0f));      /* 1 + r + r^2*P(r) */
+    const __m256i e=_mm256_slli_epi32(
+        _mm256_add_epi32(_mm256_cvtps_epi32(n),_mm256_set1_epi32(127)),23);
+    return _mm256_mul_ps(p,_mm256_castsi256_ps(e));
+}
+
+static inline float hmax8(__m256 v){
+    __m128 lo=_mm256_castps256_ps128(v),hi=_mm256_extractf128_ps(v,1);
+    lo=_mm_max_ps(lo,hi);
+    lo=_mm_max_ps(lo,_mm_movehdup_ps(lo));
+    lo=_mm_max_ps(lo,_mm_movehl_ps(lo,lo));
+    return _mm_cvtss_f32(lo);
+}
+
+/* Row-wise softmax, in place. Numerically stable (max subtracted). */
+void spur_softmax_f32(float* x,long long rows,long long cols){
+    long long vec=cols&~7LL;
+    #pragma omp parallel for schedule(static) if(rows*cols>SPUR_OMP_MIN)
+    for(long long r=0;r<rows;r++){
+        float* row=x+r*cols;
+        __m256 mx=_mm256_set1_ps(-INFINITY);
+        for(long long j=0;j<vec;j+=8) mx=_mm256_max_ps(mx,_mm256_loadu_ps(row+j));
+        float m=hmax8(mx);
+        for(long long j=vec;j<cols;j++) m=fmaxf(m,row[j]);
+        const __m256 vm=_mm256_set1_ps(m);
+        __m256 sum=_mm256_setzero_ps();
+        for(long long j=0;j<vec;j+=8){
+            const __m256 e=exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(row+j),vm));
+            _mm256_storeu_ps(row+j,e);
+            sum=_mm256_add_ps(sum,e);
+        }
+        float s=hsum8(sum);
+        for(long long j=vec;j<cols;j++){ row[j]=expf(row[j]-m); s+=row[j]; }
+        const __m256 vi=_mm256_set1_ps(1.0f/s);
+        for(long long j=0;j<vec;j+=8)
+            _mm256_storeu_ps(row+j,_mm256_mul_ps(_mm256_loadu_ps(row+j),vi));
+        for(long long j=vec;j<cols;j++) row[j]/=s;
+    }
+}
+
+void spur_softmax_f64(double* x,long long rows,long long cols){
+    #pragma omp parallel for schedule(static) if(rows*cols>SPUR_OMP_MIN)
+    for(long long r=0;r<rows;r++){
+        double* row=x+r*cols;
+        double m=row[0];
+        for(long long j=1;j<cols;j++) m=fmax(m,row[j]);
+        double s=0.0;
+        for(long long j=0;j<cols;j++){ row[j]=exp(row[j]-m); s+=row[j]; }
+        for(long long j=0;j<cols;j++) row[j]/=s;
+    }
+}
+
+/* Row-wise layernorm: out = (x-mean)/sqrt(var+eps) * g + b  (g,b optional). */
+void spur_layernorm_f32(const float* x,const float* g,const float* b,float* out,
+                        long long rows,long long cols,float eps){
+    const long long vec=cols&~7LL;
+    #pragma omp parallel for schedule(static) if(rows*cols>SPUR_OMP_MIN)
+    for(long long r=0;r<rows;r++){
+        const float* xr=x+r*cols;
+        float* orow=out+r*cols;
+        __m256 s=_mm256_setzero_ps(),sq=_mm256_setzero_ps();
+        for(long long j=0;j<vec;j+=8){
+            const __m256 v=_mm256_loadu_ps(xr+j);
+            s=_mm256_add_ps(s,v);
+            sq=_mm256_fmadd_ps(v,v,sq);
+        }
+        float sum=hsum8(s),sumsq=hsum8(sq);
+        for(long long j=vec;j<cols;j++){ sum+=xr[j]; sumsq+=xr[j]*xr[j]; }
+        const float mean=sum/cols;
+        float var=sumsq/cols-mean*mean;
+        if(var<0.0f) var=0.0f;
+        const float inv=1.0f/sqrtf(var+eps);
+        const __m256 vm=_mm256_set1_ps(mean),vv=_mm256_set1_ps(inv);
+        for(long long j=0;j<vec;j+=8){
+            __m256 y=_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xr+j),vm),vv);
+            if(g) y=_mm256_mul_ps(y,_mm256_loadu_ps(g+j));
+            if(b) y=_mm256_add_ps(y,_mm256_loadu_ps(b+j));
+            _mm256_storeu_ps(orow+j,y);
+        }
+        for(long long j=vec;j<cols;j++){
+            float y=(xr[j]-mean)*inv;
+            if(g) y*=g[j];
+            if(b) y+=b[j];
+            orow[j]=y;
+        }
+    }
+}
+
+void spur_layernorm_f64(const double* x,const double* g,const double* b,
+                        double* out,long long rows,long long cols,double eps){
+    #pragma omp parallel for schedule(static) if(rows*cols>SPUR_OMP_MIN)
+    for(long long r=0;r<rows;r++){
+        const double* xr=x+r*cols;
+        double* orow=out+r*cols;
+        double sum=0.0,sumsq=0.0;
+        for(long long j=0;j<cols;j++){ sum+=xr[j]; sumsq+=xr[j]*xr[j]; }
+        const double mean=sum/cols;
+        const double inv=1.0/sqrt(sumsq/cols-mean*mean+eps);
+        for(long long j=0;j<cols;j++){
+            double y=(xr[j]-mean)*inv;
+            if(g) y*=g[j];
+            if(b) y+=b[j];
+            orow[j]=y;
+        }
+    }
+}
+
+/* Adam update on flat buffers (same math as spur_math.nn.Adam):
+   m <- b1*m+(1-b1)*g ; v <- b2*v+(1-b2)*g^2 ;
+   p <- p - step_size*m/(sqrt(v)+eps2)   with bias corrections folded into
+   step_size = lr*sqrt(1-b2^t)/(1-b1^t) and eps2 = eps*sqrt(1-b2^t). */
+void spur_adam_f32(float* p,const float* g,float* m,float* v,long long n,
+                   float step_size,float b1,float b2,float eps2){
+    const __m256 vb1=_mm256_set1_ps(b1),vb2=_mm256_set1_ps(b2);
+    const __m256 o1=_mm256_set1_ps(1.0f-b1),o2=_mm256_set1_ps(1.0f-b2);
+    const __m256 vs=_mm256_set1_ps(step_size),ve=_mm256_set1_ps(eps2);
+    const long long vec=n&~7LL;
+    #pragma omp parallel for schedule(static) if(n>SPUR_OMP_MIN)
+    for(long long i=0;i<vec;i+=8){
+        const __m256 gg=_mm256_loadu_ps(g+i);
+        const __m256 mm=_mm256_fmadd_ps(vb1,_mm256_loadu_ps(m+i),_mm256_mul_ps(o1,gg));
+        _mm256_storeu_ps(m+i,mm);
+        const __m256 vv=_mm256_fmadd_ps(vb2,_mm256_loadu_ps(v+i),
+                                       _mm256_mul_ps(o2,_mm256_mul_ps(gg,gg)));
+        _mm256_storeu_ps(v+i,vv);
+        const __m256 upd=_mm256_div_ps(_mm256_mul_ps(vs,mm),
+                                      _mm256_add_ps(_mm256_sqrt_ps(vv),ve));
+        _mm256_storeu_ps(p+i,_mm256_sub_ps(_mm256_loadu_ps(p+i),upd));
+    }
+    for(long long i=vec;i<n;i++){
+        m[i]=b1*m[i]+(1.0f-b1)*g[i];
+        v[i]=b2*v[i]+(1.0f-b2)*g[i]*g[i];
+        p[i]-=step_size*m[i]/(sqrtf(v[i])+eps2);
+    }
+}
+
+/* AVX2 path of spur_matmul_nt_gelu_f32 plus the pre-activation stored in Pre
+   (same layout as C): the backward pass needs it, and recomputing it would
+   cost a full GEMM. GELU here is gelu_f32_scalar, exactly the function
+   spur_batch_gelu_backward differentiates. */
+void spur_matmul_nt_gelu_f32_train(const float* A,const float* B,
+                                   const float* bias,float* C,float* Pre,
+                                   long long m,long long k,long long n){
+    for(long long jb=0;jb<n;jb+=MM_NC){
+        const long long je=(jb+MM_NC<n)?jb+MM_NC:n;
+        #pragma omp parallel for schedule(static)
+        for(long long i0=0;i0<m/8;i0++){
+            const float* ar=A+(size_t)i0*8*k;
+            float* cr=C+(size_t)i0*8*n;
+            float* pr=Pre+(size_t)i0*8*n;
+            for(long long j=jb;j<je;j++){
+                const float* br=B+(size_t)j*k;
+                __m256 ac[8];
+                for(int r=0;r<8;r++) ac[r]=_mm256_setzero_ps();
+                long long q=0;
+                for(;q+7<k;q+=8){
+                    const __m256 bv=_mm256_loadu_ps(br+q);
+                    for(int r=0;r<8;r++)
+                        ac[r]=_mm256_fmadd_ps(_mm256_loadu_ps(ar+r*k+q),bv,ac[r]);
+                }
+                float tl[8]={0,0,0,0,0,0,0,0};
+                for(;q<k;q++){
+                    const float bq=br[q];
+                    for(int r=0;r<8;r++) tl[r]+=ar[r*k+q]*bq;
+                }
+                const float bj=bias?bias[j]:0.0f;
+                for(int r=0;r<8;r++){
+                    const float s=hsum8(ac[r])+tl[r]+bj;
+                    pr[(size_t)r*n+j]=s;
+                    cr[(size_t)r*n+j]=gelu_f32_scalar(s);
+                }
+            }
+        }
+        #pragma omp parallel for schedule(static)
+        for(long long i=(m/8)*8;i<m;i++){
+            const float* xr=A+(size_t)i*k;
+            float* tr=C+(size_t)i*n;
+            float* pr=Pre+(size_t)i*n;
+            for(long long j=jb;j<je;j++){
+                const float* wr=B+(size_t)j*k;
+                __m256 acc=_mm256_setzero_ps();
+                long long q=0;
+                for(;q+7<k;q+=8)
+                    acc=_mm256_fmadd_ps(_mm256_loadu_ps(xr+q),
+                                        _mm256_loadu_ps(wr+q),acc);
+                float s=hsum8(acc);
+                for(;q<k;q++) s+=xr[q]*wr[q];
+                s+=bias?bias[j]:0.0f;
+                pr[j]=s;
+                tr[j]=gelu_f32_scalar(s);
+            }
+        }
+    }
 }

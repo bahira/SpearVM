@@ -1,62 +1,74 @@
-# Audit f32 du training : fuite f64, backward scalaire, seuil OpenMP
+# f32 training audit: f64 leak, scalar backward, OpenMP threshold
 
-Date : 2026-12-16. Branche : `audit/f32-training`. Auteur : audit automatise
-(agent) sur une station Windows x86-64 (i7-7660U, AVX2 sans AVX-512).
+Date: 2026-12-16. Branch: `audit/f32-training`. Author: automated audit (agent)
+on a Windows x86-64 workstation (i7-7660U, AVX2 without AVX-512).
 
-## Méthode
+## Method
 
-1. Lecture des noyaux (`src/spur_kernels.c`, `spur_math/`), des tests et de la CI.
-2. Fuzz des noyaux contre numpy sur des tailles arbitraires (queues SIMD) :
-   `tests/test_fuzz_shapes.py` (matmul f32/f64, GEMM+GELU fusionnée, poids
-   pré-packés, `gelu_backward` contre différences finies).
-3. Mesures A/B avant/après sur la même machine, plus un bench reproductible
-   (`examples/bench_audit.py`) exécuté par la CI sur `master` et sur la branche,
-   même runner, même job (`bench-ab` dans `.github/workflows/audit.yml`).
+1. Read the kernels (`src/spur_kernels.c`, `spur_math/`), the tests and the CI.
+2. Fuzz the kernels against numpy on arbitrary shapes (SIMD tails):
+   `tests/test_fuzz_shapes.py` (matmul f32/f64, fused GEMM+GELU, pre-packed
+   weights, `gelu_backward` against finite differences).
+3. A/B measurements before/after on the same machine, plus a reproducible
+   bench (`examples/bench_audit.py`) run by CI on `master` and on the branch,
+   same runner, same job (`bench-ab` in `.github/workflows/audit.yml`).
 
-## Constat 1 : le MLP « f32 » calculait en f64
+## Finding 1: the "f32" MLP was computing in f64
 
-`SpearMLP(dtype=float32)` documente « tout en float32 », mais `gelu_erf` est un
-noyau f64 : après la première couche cachée toutes les activations et
-pré-activations passaient en float64, doublant la mémoire et divisant la largeur
-SIMD par deux pour toutes les GEMM suivantes.
+`SpearMLP(dtype=float32)` documents "everything in float32", but `gelu_erf`
+is an f64 kernel: after the first hidden layer every activation and
+pre-activation switched to float64, doubling memory and halving the SIMD
+width of every following GEMM.
 
-Preuve (avant) : `dtype activations = [float32, float64]`, logits float64.
-Correctif : une ligne dans `spur_math/nn.py` (`gelu_erf(T).astype(self.dtype)`).
-Preuve (après) : `dtype activations = [float32, float32]`, couvert par la ligne
-`dtype` du bench et par les tests existants (`test_nn_mlp.py`, gradcheck f64
-inchangé car le cast y est un no-op).
+Evidence (before): `activation dtypes = [float32, float64]`, logits float64.
+Fix: one line in `spur_math/nn.py` (`gelu_erf(T).astype(self.dtype)`).
+Evidence (after): `activation dtypes = [float32, float32]`, printed by the
+bench and covered by the existing tests (`test_nn_mlp.py`; the f64 gradcheck
+is unchanged because the cast is a no-op there).
 
-## Constat 2 : `gelu_backward` était scalaire
+## Finding 2: `gelu_backward` was scalar
 
-Les deux variantes appelaient `gelu_erf_grad_d` élément par élément (branches +
-division scalaires), et la variante f32 convertissait chaque élément en double.
-C'est le noyau chaud du backward d'entraînement.
+Both variants called `gelu_erf_grad_d` element by element (scalar branches and
+division), and the f32 variant converted every element to double. This is the
+hot kernel of the training backward pass.
 
-Correctif : boucles AVX2 vectorisées (Horner et dérivée de Horner vectoriels,
-clamp |u|<=3.5, saturation identique au scalaire), queue scalaire conservée.
-La variante f32 calcule désormais en float natif.
+Fix: vectorized AVX2 loops (vector Horner and Horner derivative, clamp
+|u|<=3.5, saturation identical to the scalar version), scalar tail kept. The
+f32 variant now computes in native float.
 
-Vérification : erreur relative contre différences finies de `gelu_erf`
-= 4.4e-10 (f64) et 1.7e-7 (f32) ; test permanent
-`test_gelu_backward_matches_finite_differences` dans le fuzz.
+Verification: relative error against finite differences of `gelu_erf`
+= 4.4e-10 (f64) and 1.7e-7 (f32); permanent test
+`test_gelu_backward_matches_finite_differences` in the fuzz file.
 
-## Constat 3 : fork/join OpenMP sur des tableaux trop petits
+## Finding 3: OpenMP fork/join on arrays that are too small
 
-Mesuré sur `gelu_backward` f32 (bench local, machine chargée) : ~176 us à n=256
-et ~230 us à n=1024, alors que le régime stable est 4.75 ns/elt à n=65536.
-Le coût fixe de la région parallèle domine jusque vers n~16k.
+Measured on f32 `gelu_backward` (local bench, loaded machine): ~176 us at
+n=256 and ~230 us at n=1024, while the steady-state rate is 4.75 ns/elt at
+n=65536. The fixed cost of the parallel region dominates up to n~16k.
 
-Correctif : clause `if(n>SPUR_OMP_MIN)` (`SPUR_OMP_MIN = 16384`) sur les trois
-noyaux chauds mesurés (`spur_batch_gelu_backward`, `_f32`, `spur_batch_gelu_erf`).
-Sous le seuil : exécution séquentielle du même code.
+Fix: `if(n>SPUR_OMP_MIN)` clause (`SPUR_OMP_MIN = 16384`) on the three measured
+hot kernels (`spur_batch_gelu_backward`, `_f32`, `spur_batch_gelu_erf`). Below
+the threshold the same code runs sequentially.
 
-## Mesures
+## Finding 4: the AVX-512 tests killed the process instead of skipping
 
-CI (`bench-ab`, même runner ubuntu partagé, même job, min-of-N) :
+`test_matmul_f32_tail.py` forces `SPUR_FORCE_AVX512` in a child process without
+checking that the CPU supports AVX-512: SIGILL on any hardware without it
+(GitHub runners included - the repository CI avoids them by running only a
+subset of the tests; my full-suite `suite` job exposed them).
 
-| Mesure | master | branche |
+Fix: C export `spur_cpu_has_avx512()` (hardware capability, independent of the
+environment override), Python binding `_cpu_has_avx512`, and
+`pytest.mark.skipif` on the two tests. On AVX-512 hardware they still run;
+elsewhere they are reported as skipped, not as a crash.
+
+## Measurements
+
+CI (`bench-ab`, same shared ubuntu runner, same job, min-of-N):
+
+| Measurement | master | branch |
 |---|---|---|
-| dtype activations MLP f32 | [f32, f64] | [f32, f32] |
+| MLP f32 activation dtypes | [f32, f64] | [f32, f32] |
 | `train_step` [64,128,10] b=64 | 0.31 ms | 0.27 ms |
 | `train_step` [64,128,10] b=256 | 1.01 ms | 0.99 ms |
 | `gelu_backward` f32 n=8192 | 37.2 us | 20.4 us |
@@ -67,37 +79,26 @@ CI (`bench-ab`, même runner ubuntu partagé, même job, min-of-N) :
 | `gelu_erf` n=8192 | 21.4 us | 16.0 us |
 | `gelu_erf` n=65536 | 102.3 us | 102.4 us |
 
-Lecture honnête : le gain sur `train_step` de ce petit MLP est modeste (13 % à
-b=64, 2 % à b=256) car le pas est dominé par les GEMM et l'overhead Python ; le
-correctif f32 compte surtout à plus grande largeur/lot (f64 = moitié de la
-largeur SIMD et double bande passante). Le backward vectorisé gagne 38-52 % sur
-tous les n, et ~79 % à n=65536. À n=65536 `gelu_erf` ne gagne rien (régime
-parallèle des deux côtés) : le seuil ne fait que retirer l'overhead sous 16k.
+Honest reading: the `train_step` gain on this small MLP is modest (13% at
+b=64, 2% at b=256) because the step is dominated by the GEMMs and Python
+overhead; the f32 fix matters most at larger widths/batches (f64 means half
+the SIMD width and double bandwidth). The vectorized backward gains 38-52%
+at every n, and ~79% at n=65536. At n=65536 `gelu_erf` gains nothing (both
+sides already in the parallel regime): the threshold only removes the
+overhead below 16k.
 
-## Constat 4 : les tests AVX-512 tuaient le process au lieu de skipper
+## Residual risks
 
-`test_matmul_f32_tail.py` force `SPUR_FORCE_AVX512` dans un process enfant sans
-vérifier que le CPU supporte AVX-512 : SIGILL sur tout matériel sans AVX-512
-(runners GitHub compris - la CI du repo les ignore en ne lançant qu'un
-sous-ensemble des tests, mon job `suite` complet les a exposés).
-
-Correctif : export C `spur_cpu_has_avx512()` (capacité matérielle, indépendante
-de la variable d'environnement), liaison Python `_cpu_has_avx512`, et
-`pytest.mark.skipif` sur les deux tests. Sur matériel AVX-512, ils tournent
-toujours ; ailleurs ils sont signalés comme sautés, pas comme crash.
-
-## Risques résiduels
-
-- Les tests AVX-512 sont sautés sur cette machine et sur les runners CI
-  actuels (CPU sans AVX-512) ; ils ne tournent que sur matériel compatible.
-- La variante f32 du backward diffère de l'ancienne (qui calculait en double)
-  de ~2e-7 relatif : négligeable pour l'entraînement, vérifié par les tests.
-- Les runners GitHub sont partagés : les chiffres du bench A/B valent en
-  comparaison relative master/branche mesurée dans le même job, pas en absolu.
-- Seuil `SPUR_OMP_MIN` = constante unique : si un noyau change de coût par
-  élément, remesurer avec `examples/bench_audit.py`.
-- Défaut connexe observé hors périmètre : `python build_package.py` sur Windows
-  ne copie pas les runtimes MinGW (libgomp, libgcc, libwinpthread) à côté du
-  DLL alors que la CI le fait à la main ; sur une machine qui n'a pas le bin de
-  MinGW dans le cache du loader, l'import échoue. Piste : les copier dans
-  `compile_native()`.
+- The AVX-512 tests are skipped on this machine and on current CI runners
+  (CPUs without AVX-512); they only run on compatible hardware.
+- The f32 backward variant differs from the old one (which computed in
+  double) by ~2e-7 relative: negligible for training, covered by the tests.
+- GitHub runners are shared: the A/B numbers hold as a relative comparison
+  master/branch measured in the same job, not as absolutes.
+- `SPUR_OMP_MIN` is a single constant: if a kernel's per-element cost
+  changes, re-measure with `examples/bench_audit.py`.
+- Related defect observed out of scope: on Windows, `python build_package.py`
+  does not copy the MinGW runtimes (libgomp, libgcc, libwinpthread) next to
+  the DLL, while the CI does it by hand; on a machine without the MinGW bin
+  directory visible to the loader, the import fails. Suggested fix: copy them
+  in `compile_native()`.

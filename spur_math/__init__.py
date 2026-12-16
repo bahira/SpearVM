@@ -388,3 +388,108 @@ class PackedNT:
         bp = bias.ctypes.data_as(_PFc) if bias is not None else None
         _mmg_packed(self._ptr(A), self._h, bp, self._ptr(C), m, self.k, self.n)
         return C
+
+
+# ---- transformer primitives (softmax / layernorm / adam / training GEMM) ----
+_softmax_f32 = _dll.spur_softmax_f32
+_softmax_f32.argtypes = [_PF, ctypes.c_longlong, ctypes.c_longlong]
+_softmax_f32.restype = None
+_softmax_f64 = _dll.spur_softmax_f64
+_softmax_f64.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_longlong,
+                         ctypes.c_longlong]
+_softmax_f64.restype = None
+
+_PD = ctypes.POINTER(ctypes.c_double)
+_ln_f32 = _dll.spur_layernorm_f32
+_ln_f32.argtypes = [_PF, _PF, _PF, _PF, ctypes.c_longlong, ctypes.c_longlong,
+                    ctypes.c_float]
+_ln_f32.restype = None
+_ln_f64 = _dll.spur_layernorm_f64
+_ln_f64.argtypes = [_PD, _PD, _PD, _PD, ctypes.c_longlong, ctypes.c_longlong,
+                    ctypes.c_double]
+_ln_f64.restype = None
+
+_adam_f32 = _dll.spur_adam_f32
+_adam_f32.argtypes = [_PF, _PF, _PF, _PF, ctypes.c_longlong] + [ctypes.c_float] * 4
+_adam_f32.restype = None
+
+_mm_gelu_train = _dll.spur_matmul_nt_gelu_f32_train
+_mm_gelu_train.argtypes = [_PF, _PF, _PF, _PF, _PF,
+                           ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong]
+_mm_gelu_train.restype = None
+
+
+def _f32_or_f64(x):
+    return np.float32 if np.asarray(x).dtype == np.float32 else np.float64
+
+
+def softmax(x):
+    """Row-wise softmax over the last axis (SpearVM kernel). Returns a copy."""
+    x = np.ascontiguousarray(x)
+    dt = _f32_or_f64(x)
+    x = x.astype(dt, copy=False)
+    out = np.ascontiguousarray(x).reshape(-1, x.shape[-1]).copy()
+    if dt == np.float32:
+        _softmax_f32(out.ctypes.data_as(_PF), out.shape[0], out.shape[1])
+    else:
+        _softmax_f64(out.ctypes.data_as(_PD), out.shape[0], out.shape[1])
+    return out.reshape(x.shape)
+
+
+def layernorm(x, g=None, b=None, eps=1e-5):
+    """Row-wise layer norm over the last axis, optional affine (SpearVM kernel)."""
+    x = np.ascontiguousarray(x)
+    dt = _f32_or_f64(x)
+    x = x.astype(dt, copy=False)
+    cols = x.shape[-1]
+    rows = x.size // cols
+    out = np.empty_like(x)
+    if g is not None:
+        g = np.ascontiguousarray(g, dtype=dt)
+    if b is not None:
+        b = np.ascontiguousarray(b, dtype=dt)
+    gp = g.ctypes.data_as(_PF) if g is not None else None
+    bp = b.ctypes.data_as(_PF) if b is not None else None
+    if dt == np.float32:
+        _ln_f32(x.ctypes.data_as(_PF), gp, bp, out.ctypes.data_as(_PF),
+                rows, cols, eps)
+    else:
+        _ln_f64(x.ctypes.data_as(_PD),
+                g.ctypes.data_as(_PD) if g is not None else None,
+                b.ctypes.data_as(_PD) if b is not None else None,
+                out.ctypes.data_as(_PD), rows, cols, eps)
+    return out
+
+
+def adam_update(p, g, m, v, step_size, b1, b2, eps2):
+    """In-place Adam on flat float32 buffers (SpearVM kernel). Returns False
+    (and does nothing) when the buffers are not float32 contiguous."""
+    arrays = [p, g, m, v]
+    if any(np.asarray(a).dtype != np.float32 or not np.asarray(a).flags.c_contiguous
+           for a in arrays):
+        return False
+    n = p.size
+    if n == 0:
+        return True
+    _adam_f32(p.ctypes.data_as(_PF), g.ctypes.data_as(_PF),
+              m.ctypes.data_as(_PF), v.ctypes.data_as(_PF), n,
+              float(step_size), float(b1), float(b2), float(eps2))
+    return True
+
+
+def matmul_nt_gelu_train(a, b, bias=None):
+    """Like matmul_nt_gelu (float32 only) but also returns the pre-activation:
+    (gelu(A.B^T + bias), A.B^T + bias). Needed by training backwards passes."""
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    b = np.ascontiguousarray(b, dtype=np.float32)
+    m, k = a.shape
+    n = b.shape[0]
+    c = np.empty((m, n), dtype=np.float32)
+    pre = np.empty((m, n), dtype=np.float32)
+    bp = None
+    if bias is not None:
+        bias = np.ascontiguousarray(bias, dtype=np.float32)
+        bp = bias.ctypes.data_as(_PF)
+    _mm_gelu_train(a.ctypes.data_as(_PF), b.ctypes.data_as(_PF), bp,
+                   c.ctypes.data_as(_PF), pre.ctypes.data_as(_PF), m, k, n)
+    return c, pre

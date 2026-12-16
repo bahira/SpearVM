@@ -1,7 +1,7 @@
-"""Fuzz des noyaux C contre numpy sur des tailles arbitraires.
+"""Fuzz the C kernels against numpy on arbitrary shapes.
 
-Cible : les queues de boucles SIMD (m%8, k%8, n%32, m%4...) ou une erreur
-d'indice se cache facilement. Deterministe (graine fixe), tailles petites.
+Targets the SIMD loop tails (m%8, k%8, n%32, m%4...) where an index bug hides
+easily. Deterministic (fixed seeds), small sizes, runs anywhere.
 """
 import numpy as np
 import pytest
@@ -33,6 +33,12 @@ def test_matmul_nt_matches_numpy(trial):
         assert err < tol, (dt.__name__, m, k, n, float(err))
 
 
+def _gelu_ref(x):
+    import math
+    x = x.astype(np.float64)
+    return 0.5 * x * (1.0 + np.vectorize(math.erf)(x / np.sqrt(2.0)))
+
+
 @pytest.mark.parametrize("trial", range(40))
 def test_matmul_nt_gelu_matches_reference(trial):
     m, k, n = _shapes(40, seed=7)[trial]
@@ -40,16 +46,11 @@ def test_matmul_nt_gelu_matches_reference(trial):
     A = rng.standard_normal((m, k)).astype(np.float32)
     B = rng.standard_normal((n, k)).astype(np.float32)
     bias = rng.standard_normal(n).astype(np.float32)
-    for got, ref in ((sm.matmul_nt_gelu(A, B), _gelu_ref(A @ B.T.astype(np.float32))),
-                     (sm.matmul_nt_gelu(A, B, bias), _gelu_ref(A @ B.T.astype(np.float32) + bias))):
+    base = A.astype(np.float64) @ B.astype(np.float64).T
+    for got, ref in ((sm.matmul_nt_gelu(A, B), _gelu_ref(base)),
+                     (sm.matmul_nt_gelu(A, B, bias), _gelu_ref(base + bias))):
         err = np.abs(got - ref).max() / (np.abs(ref).max() + 1e-9)
         assert err < 1e-2, (m, k, n, float(err))
-
-
-def _gelu_ref(x):
-    import math
-    x = x.astype(np.float64)
-    return 0.5 * x * (1.0 + np.vectorize(math.erf)(x / np.sqrt(2.0)))
 
 
 def test_packed_matches_unpacked():
