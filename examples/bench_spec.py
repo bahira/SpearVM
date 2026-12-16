@@ -62,7 +62,8 @@ train(target, X, y, 120, 64, rng, "target")
 train(draft, X, y, 120, 64, rng, "draft ")
 
 seed = text[:16]                                # leave room inside ctx
-N = 48
+N = 40
+assert len(seed) + N < CTX, "the spec prototype only runs inside the window"
 ref = greedy(target, seed, N)
 assert len(ref) == N, "bench vacuous: no room left in the window"
 t0 = time.perf_counter()
