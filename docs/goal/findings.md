@@ -15,8 +15,8 @@ plus the analysis (survey -> mapping -> ranked combos).
 | M1 Survey DeepSeek / MiniMax / Photon | done | mechanisms from the papers + web sources | paper-level, not reproduced here |
 | M1 Survey kernel-forge / speararchitecture | done | numbers quoted with provenance; 3 sampled values re-checked by hand against the stored files | subagent timing figures may differ from this machine |
 | M1 Survey xeno | done | FOULEK/Parseval absence re-grepped (0 hits), 66.29% ratio and the 5-lane bound comment re-checked in the repo | CUDA numbers are README claims of T4 runs |
-| M1 Survey superspear | pending | - | subagent still running |
-| M2 Mapping onto SpearVM bricks | done for 6 sources | every technique -> has/partial/missing with the file | superspear rows pending |
+| M1 Survey superspear | done | 92 ledger files, OP_COST pdiv=4, the "79 of 89" audit line and the 1.198 ns floor re-checked in the repo | the repo's own docs contradict each other on registry size (§8 of the survey) |
+| M2 Mapping onto SpearVM bricks | done | every technique -> has/partial/missing with the file, for all 7 sources | the mapping is judgment; no code depends on it |
 | M3 Ranked combos | done | 8 combos ranked with verification plans | ranking is judgment, not measurement |
 | M4 KV cache (C1) | done | bit-exact vs full recompute (test atol 1e-12; CI logits diff 0.0); speedup 1.06-1.11x / 1.24-1.29x / 1.65-1.76x / 3.00-3.32x at ctx 32/64/128/256 | ctx > window falls back to recompute (documented) |
 | M4 Linear attention (C2) | done | exact vs the quadratic definition (1e-12), finite-difference gradcheck of dq/dk/dv; speedup 1.75x / 3.44x / 6.97x / 14.61x / 26.76x at T=128..2048 | softmax arm is numpy, not the AVX2 kernel; quality not measured (C4) |
@@ -45,12 +45,10 @@ plus the analysis (survey -> mapping -> ranked combos).
 
 - bf16/fp16 kernels: no avx512_bf16 hardware to verify them (repo rule:
   every number measured).
-- Hybrid linear/softmax quality (C4), PHOTON-lite hierarchy (C5), MLA latent
-  cache (C6), Bernstein certificate on the GELU kernel (C8): ranked in
-  `combos.md` with feasibility and verification plans, not implemented in
-  this run.
-- The last survey (superspear) will fill the remaining rows of
-  `mapping.md`.
+- Hybrid linear/softmax quality at scale (C4 full hybrid), PHOTON-lite
+  hierarchy (C5), MLA latent cache (C6), Bernstein certificate on the GELU
+  kernel (C8): ranked in `combos.md` with feasibility and verification
+  plans, not implemented in this run.
 
 ## Reproduce
 

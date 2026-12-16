@@ -17,11 +17,12 @@ combinations - measured, not asserted.
 
 ## Ledger
 
-- M1 in progress: `survey.md` (DeepSeek/MiniMax/Photon, web-verified),
-  `survey-forge-arch.md` (kernel-forge + speararchitecture) and
-  `survey-xeno.md` (spot-checked: FOULEK/Parseval absence, 66.29% ratio,
-  5-lane bound comment all match the source repo) are done; the superspear
-  survey is still running.
+- M1 done: all 7 sources surveyed - `survey.md` (DeepSeek/MiniMax/Photon,
+  web-verified), `survey-forge-arch.md` (kernel-forge + speararchitecture),
+  `survey-xeno.md` and `survey-superspear.md` - each spot-checked against
+  its source repo (xeno: FOULEK/Parseval absence, 66.29%, the 5-lane bound
+  comment; superspear: 92 ledger files, OP_COST pdiv=4, the "79 of 89" audit
+  line, the 1.198 ns floor).
 - M3 done: `combos.md` ranked 8 combos (C1-C8), each with novelty,
   feasibility and verification plan.
 - M4 done (3 measured prototypes):

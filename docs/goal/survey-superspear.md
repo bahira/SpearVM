@@ -192,7 +192,10 @@ not re-derived here; numbers marked *(computed)* were counted by me from the fil
 - **Mechanism:** `pdiv(a,b)` floors the denominator at ±1e-4 (sign preserved) and clamps the result to
   ±1e4. Every backend reproduces this exactly (JS, WASM opcode sequence, C `copysignf`/`fminf`/`fmaxf`,
   Python `min/max`, Rust helper, Triton helper). Discovered formulas *exploit* the rails as free
-  saturation: the Gaussian CDF champion's tiny divisor turns division into a hard plateau of exactly Φ's shape.
+  saturation: PAPER.md §2.3 states "the Gaussian CDF champion *exploits these rails as free saturation* —
+  its tiny divisor (3.4e-5) turns the division into a hard plateau, exactly the shape of Φ" (README-level
+  claim; note the current `ledger/gaussian_cdf.json` precise champion is an erf-based form at cost 23,
+  speedup ×1.48, so that description predates or refers to a different champion revision).
 - **Where:** `src/lib/spear/engine.ts` (`evaluateNode`, `toC`, `toMisraC`, `toPython`), `src/lib/spear/wasm.ts`
   (`pdiv` opcode sequence), `spear-rs/src/eval.rs` (`pdiv`), `spear-rs/src/emit.rs` (`_spear_pdiv`).
 - **Transferable to SpearVM?** Yes. If the search may emit divisions, a total, documented division operator
@@ -423,12 +426,12 @@ not re-derived here; numbers marked *(computed)* were counted by me from the fil
 - **Numbers:** the index code itself carries no measured numbers; `docs/XENO-TOP50.md` claims "65.0x moins de dot products à 5% de bruit, SCORE_EXACT=true" (README-style claim about the prototype) and "1M : 0.129 ms (1085x) ; 4.19M : 0.74 ms (3863x) ; mais 24k = 1.0x" (claim sourced to XENO, not re-measured here).
 - **Transferable to SpearVM?** Yes as an idea for screening large candidate/vector sets with a zero-false-negative guarantee; it is orthogonal to numerical kernels.
 
-### 7.2b MCP server with a validity gate
+### 7.4 MCP server with a validity gate
 - **Mechanism:** five tools (`discover`, `list_kernels`, `get_kernel`, `evaluate_kernel`, `run_benchmark`) wrapping the engine; `discover` refuses to return exports when R² < 0.9, on the ground that "Exports for a formula that explains nothing are worse than no result".
 - **Where:** `src/mcp/server.ts` (`MIN_R2 = 0.9`).
 - **Transferable to SpearVM?** Yes if SpearVM exposes tools to agents; the refusal rule is the interesting part.
 
-### 7.3b PySR head-to-head harness with honesty caveats
+### 7.5 PySR head-to-head harness with honesty caveats
 - **Mechanism:** export 12 registry tasks to CSV (X + y) plus a manifest containing the SPEAR champion re-scored on exactly those rows (self-check ratio should be ×1.000), run `PySRRegressor(niterations=40, populations=15, ...)` on the same rows, compare plain MSE only; the README explicitly forbids comparing wall-clock and cost units.
 - **Where:** `integrations/pysr-comparison/`.
 - **Transferable to SpearVM?** Yes. A baseline harness that states what may and may not be concluded is more valuable than its numbers.
@@ -438,7 +441,7 @@ not re-derived here; numbers marked *(computed)* were counted by me from the fil
 ## 8. Where the project's numbers disagree (read before trusting any headline)
 
 - Registry size: README says "111 tasks registered, 92 audited as kernels"; `RELEASE_NOTES.md` (older) says "48-task benchmark registry"; `REPORTS/benchmark-snapshot.md` is a dated v1.10 snapshot "89 tâches, 44 exactes"; `REPORTS/INDEX.md` says the snapshot is dated and does not move. The ledger in this clone has 92 files (computed).
-- Fast-slot coverage: README "56"; `spear-rs/BENCH.md` "64 tâches ont un fast slot"; `RESEARCH-REFERENCE.md` "Validated fast slots read 65 → 55" in one paragraph and "56 of 92" elsewhere; `benchmark-snapshot.md` "85/89" (dated). These are different dates and different definitions (validated vs present).
+- Fast-slot coverage: README "56"; `spear-rs/BENCH.md` "64 tâches ont un fast slot"; `RESEARCH-REFERENCE.md` "Validated fast slots read 65 → 55" in one paragraph and "56 of 92" elsewhere; `benchmark-snapshot.md` "85/89" (dated). These are different dates and different definitions (validated vs present). One local example: the swiglu_fused donated slot is "4 units" in `RESEARCH-REFERENCE.md` and in `spear-rs/BENCH.md` (fast cost 4), but the `scripts/fill-fast-slots.ts` comment says "5 units".
 - KV-cache: the 80.31 % figure is real (`kv-real-results.json`), but `REPORTS/INDEX.md` and the audit call it a statistical tie: at cap=320 random already retains 73.8 %, H2O wins at cap=64 (45.94 vs 45.60), and the +0.118 pt margin is "~500× smaller than sample dispersion".
 - Speed multipliers: modelled vs measured can differ by 3-6× on individual kernels (`REPORTS/wallclock-bench.md`); 31 records now carry measured speedups (computed from `ledger/`).
 

@@ -87,6 +87,26 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 | Orthonormal FWHT | - | missing | O(d log d) structured rotation |
 | Micro-arch findings (NT stores, register blocking) | f32 audit | has | same "measure, don't assume" discipline |
 
+## superspear (survey-superspear.md)
+
+| Technique | SpearVM brick | Status | Note |
+|---|---|---|---|
+| Multi-objective GP search (NSGA-II) | - | missing | SpearVM has no kernel-discovery search; its kernels are hand-written |
+| ALU/SFU cost model in the objective | - | missing | ~20-line cost table, reusable |
+| Annealed parsimony + dual population + UCB bandits | - | missing | search heuristics |
+| Constant refinement + closed-form snapping | - | missing | snap to pi/e/sqrt2 only if the score strictly improves |
+| Protected division + documented rails semantics | - | missing | SpearVM kernels are total over R by construction |
+| Keijzer linear scaling with shaped-node discipline | - | missing | store the formula whose metric you store |
+| AST-as-truth ledger + `audit-champions` recomputation | `docs/goal/` + tests | partial | this GOAL's ledger and provenance tags follow the same spirit |
+| Precise + fast operating point per kernel | gelu variants (`gelu_erf` vs `gelu_quintic`) | partial | two GELUs exist, no validated fast-slot gate |
+| Milestone ladder as certification level | tests + docs | partial | no formal level scale |
+| MISRA-C99 / WASM / Rust / PyTorch exporters | - | missing | SpearVM ships C kernels only |
+| Wall-clock cost validation + resolution floor | `bench_audit.py` A/B | partial | A/B exists, no floor/noise-significance rule |
+| f32 degradation disclosure | f32 audit | has | exactly what `AUDIT-F32-TRAINING.md` does |
+| Cross-backend op tests including rails | kernel parity tests | partial | no rails to probe (total kernels) |
+| Multi-seed reporting | 2-seed A/B in `bench_hybrid.py` | partial | mean over 2 seeds only |
+| Holdout / OOD probe, farm workers, npm package | - | missing | not needed at SpearVM's scale yet |
+
 ## Summary
 
 The missing bricks that unlock the most combos, in dependency order:
