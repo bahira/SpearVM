@@ -2,7 +2,7 @@
 
 Milestone M5. Everything below was measured or read in a cited source; the
 provenance of every number is stated. Companion files: `survey.md`,
-`survey-forge-arch.md` (+ superspear/xeno when their surveys land),
+`survey-forge-arch.md`, `survey-xeno.md`, `survey-superspear.md`,
 `mapping.md`, `combos.md`, `PLAN.md`.
 
 ## What was delivered
@@ -26,10 +26,10 @@ rational.
 | M4 Linear attention (C2) | done | exact vs the quadratic definition (1e-12), finite-difference gradcheck of dq/dk/dv; speedup 1.75x / 3.44x / 6.97x / 14.61x / 26.76x at T=128..2048 | softmax arm is numpy, not the AVX2 kernel; quality not measured (C4) |
 | M4 Speculative decoding (C3) | done | output identical to plain greedy (f64 K=1,3,5; f32 K=3; f32 K=2,4,8 within the window); acceptance 24.1/12.0/6.0%, speedup 0.59x/0.44x/0.29x (K=2/4/8) | negative speed result with this draft; exactness holds only inside ctx |
 | M4 Exact accumulation + Freivalds (C7) | done | order-free exact sums (50 permutations), P^-rounds false accept, audit O(1) on a correct product and >1e6 on a corrupted entry | exact path is a Python loop: a checker, not a hot path |
-| M4 Linear attention in MiniGPT (C4) | done | gradcheck f64 at the same 1e-6 as softmax; quality A/B on CI: softmax 2.8056 vs linear 3.6037 mean loss (2 seeds) - the published short-T wall reproduced; 2-layer stack: ss 2.7979 vs ls 3.5931 vs ll 3.6873 - one softmax out of two does not recover quality | the 8-layer 7:1 layout is expressible but beyond the bench budget; no fused scan kernel |
-| M4 MLA latent cache (C6) | done | f64 exact at full rank (3.3e-15 vs the full cache), absorbed projections (score cost T.r), per-rank error curve, bounded cache bytes | random untrained projections are destructive below full rank; no CPU speed win at this size |
-| M4 PHOTON-lite window (C5) | done (decoder primitive) | gradcheck f64, window=1 is the identity mask, truncated cache exact at 1e-12 and bounded, quality full 2.8056 vs window 8 2.7514 | chunk encoder, converter and the two extra losses not implemented; cache dropped once the window slides (absolute positions) |
-| M4 Bernstein certificate (C8) | done | certified 1.472e-4 >= measured 2.337e-5 on [0, 3.5]; plain subdivision 7.7e5 (10 orders looser) | only [0, 3.5] certified; beyond the clamp the error is bounded analytically but not certified |
+| M4 Linear attention in MiniGPT (C4) | done | gradcheck f64 at the same 1e-6 as softmax; quality A/B on CI: softmax 2.8056 vs linear 3.6037 mean loss (2 seeds) - the published short-T wall reproduced; 2-layer stack on CI: ss 2.7979 vs ls 3.6047 vs ll 3.6868 - one softmax out of two does not recover quality | the 8-layer 7:1 layout is expressible but beyond the bench budget; no fused scan kernel |
+| M4 MLA latent cache (C6) | done | CI: f64 exact at full rank (4.11e-15 vs the full cache), absorbed projections (score cost T.r), per-rank error curve (1.67e-6 at dh, lossy below), cache 1-8x smaller | random untrained projections are destructive below full rank; no CPU speed win at this size (33.2 vs 67.4 ms) |
+| M4 PHOTON-lite window (C5) | done (decoder primitive) | gradcheck f64, window=1 is the identity mask, truncated cache exact at 1e-12 and bounded; CI: quality full 2.8056 vs window 8 2.7514, decode at ctx 256 18.8 vs 28.2 ms | chunk encoder, converter and the two extra losses not implemented; cache dropped once the window slides (absolute positions) |
+| M4 Bernstein certificate (C8) | done | certified 1.472e-4 >= measured 2.337e-5 on [0, 3.5] (exact rational arithmetic, platform-independent); plain subdivision 7.7e5 (10 orders looser) | only [0, 3.5] certified; beyond the clamp the error is bounded analytically but not certified |
 
 ## The three honest lessons
 
@@ -48,8 +48,8 @@ rational.
    negative result worth keeping: the recipe needs a good draft and an
    expensive target, not just the algorithm.
 4. **Mixing linear and softmax is not a free lunch either.** One softmax
-   layer out of two does not recover softmax quality (3.59 vs 2.80), and the
-   PHOTON window costs nothing at short context (2.75 vs 2.81) while
+   layer out of two does not recover softmax quality (CI: 3.60 vs 2.80),
+   and the PHOTON window costs nothing at short context (2.75 vs 2.81) while
    bounding the cache 8x. The certificate closes the loop on rigor: the
    shipped erf rational's error is now *proved* <= 1.472e-4 (measured
    2.337e-5), where plain interval arithmetic could only say 7.7e5.

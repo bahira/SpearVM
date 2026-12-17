@@ -68,12 +68,13 @@ bench budget.
 Verification: `test_gradcheck_f64[ls]` passes at the same threshold as
 softmax; `bench_hybrid.py` on the ubuntu CI runner, same corpus / batch
 order / 120 steps / 2 seeds: mean final loss **softmax 2.8056 vs linear
-3.6037** (1 layer) and, 2 layers, **ss 2.7979 vs ls 3.5931 vs ll 3.6873** -
+3.6037** (1 layer) and, 2 layers, **ss 2.7979 vs ls 3.6047 vs ll 3.6868** -
 one softmax layer out of two does NOT recover softmax quality, the linear
-wall dominates even at 50%. Forward at T=512 (B=2, 2 layers, local laptop -
-relative only): ss 565 / ls 393 / ll 178 ms, the linear layer ~3x cheaper.
-Honest conclusion: linear attention is a long-context tool, and the hybrid
-ratio that recovers quality is higher than 1:1 - a documented upgrade path.
+wall dominates even at 50%. Forward at T=512 (B=2, 2 layers, CI): ss 35.5 /
+ls 31.5 / ll 27.8 ms - the linear layer is cheaper, but the block is
+GEMM-dominated. Honest conclusion: linear attention is a long-context tool,
+and the hybrid ratio that recovers quality is higher than 1:1 - a documented
+upgrade path.
 
 ## C5. PHOTON-lite: bounded local attention  [DONE, measured - the decoder primitive]
 
@@ -88,8 +89,8 @@ Verification: gradcheck f64 with window=3; window=1 makes attention the
 identity on v (out == v, probs == I); the truncated cache equals the full
 forward at 1e-12 while staying at `window` entries; `bench_photon.py`:
 quality full 2.8056 vs window 8 2.7514 (2 seeds - locality costs nothing at
-short context), decode at ctx 256 with window 32: 64 tokens in 398 ms
-cached vs 518 ms recompute (local), cache bound 8x smaller.
+short context), decode at ctx 256 with window 32: 64 tokens in 18.8 ms
+cached vs 28.2 ms recompute (CI, 1.5x), cache bound 8x smaller.
 Not implemented (scope): the chunk encoder, the context converter and the
 recursive-reconstruction / next-context losses - the full PHOTON hierarchy.
 Once the context window slides the cache is dropped: learned absolute
@@ -104,12 +105,12 @@ Feasibility: `kv_rank=r` in MiniGPT - the cache stores k.Dk and v.Dv (2r
 values per position instead of 2.dh) and the up-projections are absorbed
 into the query (q.Dk) and the output ((p.c_v).Dv^T), so the score cost is
 T.r too.
-Verification: f64 at r = dh with orthonormal D: max logit diff 3.3e-15 vs
+Verification: f64 at r = dh with orthonormal D: max logit diff 4.11e-15 vs
 the full cache (exact). Rank curve (f32, untrained random bases): r=dh
-1.2e-6, dh/2 2.7, dh/4 3.9 - below full rank random projections are
+1.67e-6, dh/2 2.7, dh/4 3.9 - below full rank random projections are
 destructive (a trained MLA learns them, absorbed into Wk/Wv/Wo), so the
 cache win (dh/r: 1x / 2x / 4x / 8x smaller) costs quality until trained.
-Decode 128 tokens at ctx 64 (local): 302 ms full vs 557 ms latent - no CPU
+Decode 128 tokens at ctx 64 (CI): 33.2 ms full vs 67.4 ms latent - no CPU
 speed win at this size, the extra kernel calls dominate the FLOP saving.
 
 ## C7. Exact exponent-bucket accumulation as a deterministic reduction  [DONE]
@@ -143,6 +144,8 @@ asserts bound >= measured, bound < 100x measured and loose > 1e5 x bound.
 
 ## Top picks for this run
 
-C1 (done) and C2 (in progress) are the two measured prototypes required by
-M4; C3 is next if the budget allows. C8 is the most valuable long-term item
-but is a multi-milestone effort (interval library + certificate + audit).
+All eight combos are now DONE or explicitly scoped: C1-C4, C6-C8 measured, C5
+at the decoder primitive (the full hierarchy is documented as not
+implemented). The remaining upgrades are the ones each entry names: RoPE for
+a sliding cache, a trained MLA, the 8-layer 7:1 layout, the PHOTON chunk
+encoder with its two extra losses.

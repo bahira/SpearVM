@@ -46,12 +46,12 @@ combinations - measured, not asserted.
   - linear attention as a MiniGPT option (C4): gradchecked at 1e-6, but the
     quality A/B on CI shows the published wall - softmax 2.8056 vs linear
     3.6037 mean loss (2 seeds, 120 steps) - same branch.
-  - multi-layer stack with per-layer attention patterns (C4 full): 2 layers,
-    ss 2.7979 vs ls 3.5931 vs ll 3.6873 - one softmax out of two does not
-    recover the quality; the 7:1 pattern is expressible.
-  - MLA latent KV cache (C6): exact at full rank in f64 (3.3e-15), absorbed
-    projections, rank curve + cache bytes measured.
+  - multi-layer stack with per-layer attention patterns (C4 full): 2 layers
+    on CI, ss 2.7979 vs ls 3.6047 vs ll 3.6868 - one softmax out of two does
+    not recover the quality; the 7:1 pattern is expressible.
+  - MLA latent KV cache (C6): exact at full rank in f64 (4.11e-15 on CI),
+    absorbed projections, rank curve + cache bytes measured.
   - PHOTON-lite bounded window (C5): exact truncated cache, quality parity
-    at short context, 8x cache bound.
+    at short context (2.7514 vs 2.8056), 8x cache bound.
   - Bernstein certificate of the shipped erf rational (C8): proved
     1.472e-4 vs measured 2.337e-5; plain subdivision 7.7e5.
