@@ -114,6 +114,23 @@ def test_q8_0_and_q4_0_decode(tmp_path):
         read_gguf(p)
 
 
+def test_q5_0_decode(tmp_path):
+    d = np.float16(0.25)
+    qh = np.array([0b1010_0101, 0, 0, 0], np.uint8)
+    qs = np.arange(16, dtype=np.uint8) * 0x13
+    blk = np.float16(d).tobytes() + qh.tobytes() + qs.tobytes()
+    p = _write_gguf(tmp_path / "q5.gguf", [], [("w", (32,), 6, blk)])
+    _, t = read_gguf(p)
+    qhv = int.from_bytes(qh.tobytes(), "little")
+    want = np.empty(32, np.float32)
+    for j in range(16):
+        xh0 = ((qhv >> j) << 4) & 0x10
+        xh1 = (qhv >> (j + 12)) & 0x10
+        want[j] = ((int(qs[j]) & 0xF) | xh0) - 16
+        want[j + 16] = ((int(qs[j]) >> 4) | xh1) - 16
+    np.testing.assert_allclose(t["w"], want * np.float32(d), rtol=1e-7)
+
+
 def _ref_q4_K(blk):
     d = np.frombuffer(blk[0:2].tobytes(), np.float16)[0].astype(np.float32)
     dmin = np.frombuffer(blk[2:4].tobytes(), np.float16)[0].astype(np.float32)

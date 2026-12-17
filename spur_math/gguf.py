@@ -32,6 +32,7 @@ _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f",
 # quantized block layouts: type id -> (elements per block, bytes per block),
 # ported from llama.cpp ggml-quants.c dequantize_row_* (QK_K = 256)
 _BLOCKS = {2: (32, 18),        # Q4_0:  half d; u8 qs[16]
+           6: (32, 22),        # Q5_0:  half d; u8 qh[4], u8 qs[16]
            8: (32, 34),       # Q8_0:  half d; i8 qs[32]
            12: (256, 144),    # Q4_K:  half d, half dmin, u8 scales[12], u8 qs[128]
            14: (256, 210)}    # Q6_K:  u8 ql[128], u8 qh[64], i8 scales[16], half d
@@ -50,6 +51,19 @@ def _dequant(ttype, raw):
         qs = b[:, 2:]
         lo = (qs & 0x0F).astype(np.int8) - 8
         hi = (qs >> 4).astype(np.int8) - 8
+        return (np.concatenate([lo, hi], axis=1) * d[:, None]).ravel()
+    if ttype == 6:                                   # Q5_0
+        b = raw.reshape(-1, 22)
+        d = _half_to_f32(b[:, :2])
+        qh = (b[:, 2:6].astype(np.uint32) * np.array([1, 1 << 8, 1 << 16,
+                                                     1 << 24], np.uint32)
+              ).sum(axis=1)
+        qs = b[:, 6:].astype(np.uint32)
+        j = np.arange(16, dtype=np.uint32)
+        xh0 = ((qh[:, None] >> j) << 4) & 0x10
+        xh1 = (qh[:, None] >> (j + 12)) & 0x10
+        lo = ((qs & 0x0F) | xh0).astype(np.int32) - 16
+        hi = ((qs >> 4) | xh1).astype(np.int32) - 16
         return (np.concatenate([lo, hi], axis=1) * d[:, None]).ravel()
     if ttype == 8:                                   # Q8_0
         b = raw.reshape(-1, 34)
