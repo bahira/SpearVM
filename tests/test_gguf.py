@@ -201,3 +201,118 @@ def test_truncated_tensor_raises(tmp_path):
     p.write_bytes(p.read_bytes()[:-4])
     with pytest.raises(ValueError, match="truncated"):
         read_gguf(p)
+
+
+def _ref_q2_K(blk):
+    d = np.frombuffer(blk[80:82].tobytes(), np.float16)[0].astype(np.float32)
+    dmin = np.frombuffer(blk[82:84].tobytes(), np.float16)[0].astype(np.float32)
+    sc, q = blk[0:16].astype(np.int32), blk[16:80].astype(np.int32)
+    y = np.empty(256, np.float32)
+    k = 0
+    for n in range(2):
+        for j in range(4):
+            for hf in range(2):
+                s = sc[k]
+                k += 1
+                dl, ml = d * (s & 0xF), dmin * (s >> 4)
+                for l in range(16):
+                    y[n * 128 + (2 * j + hf) * 16 + l] = (
+                        dl * ((q[n * 32 + hf * 16 + l] >> (2 * j)) & 3) - ml)
+    return y
+
+
+def _ref_q3_K(blk):
+    d = np.frombuffer(blk[108:110].tobytes(), np.float16)[0].astype(np.float32)
+    hm, q = blk[0:32], blk[32:96].astype(np.int32)
+    aux = np.frombuffer(blk[96:108].tobytes(), np.uint32).copy()
+    tmp, km1, km2 = aux[2], np.uint32(0x03030303), np.uint32(0x0f0f0f0f)
+    a2 = ((aux[0] >> 4) & km2) | (((tmp >> 4) & km1) << 4)
+    a3 = ((aux[1] >> 4) & km2) | (((tmp >> 6) & km1) << 4)
+    a0 = (aux[0] & km2) | (((tmp >> 0) & km1) << 4)
+    a1 = (aux[1] & km2) | (((tmp >> 2) & km1) << 4)
+    scales = np.frombuffer(np.array([a0, a1, a2, a3], np.uint32).tobytes(), np.int8)
+    y = np.empty(256, np.float32)
+    k, m = 0, 1
+    for n in range(2):
+        for j in range(4):
+            for hf in range(2):
+                dl = d * (int(scales[k]) - 32)
+                k += 1
+                for l in range(16):
+                    low = (q[n * 32 + hf * 16 + l] >> (2 * j)) & 3
+                    y[n * 128 + (2 * j + hf) * 16 + l] = dl * (
+                        low - (0 if hm[hf * 16 + l] & m else 4))
+            m <<= 1
+    return y
+
+
+def _ref_q5_K(blk):
+    d = np.frombuffer(blk[0:2].tobytes(), np.float16)[0].astype(np.float32)
+    dmin = np.frombuffer(blk[2:4].tobytes(), np.float16)[0].astype(np.float32)
+    sc, qh, ql = blk[4:16].astype(np.int32), blk[16:48], blk[48:176]
+    y = np.empty(256, np.float32)
+    u1, u2 = 1, 2
+    for it in range(4):
+        for hf, uu in ((0, u1), (1, u2)):
+            j = 2 * it + hf
+            if j < 4:
+                s, mm = sc[j] & 63, sc[j + 4] & 63
+            else:
+                s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4)
+                mm = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)
+            d1, m1 = d * s, dmin * mm
+            for l in range(32):
+                q = int(ql[it * 32 + l])
+                v = (q >> 4) if hf else (q & 0xF)
+                v += 16 if (qh[l] & uu) else 0
+                y[it * 64 + hf * 32 + l] = d1 * v - m1
+        u1 <<= 2
+        u2 <<= 2
+    return y
+
+
+def test_q2_K_q3_K_q5_K_against_references(tmp_path):
+    rng = np.random.default_rng(1)
+    q2k = rng.integers(0, 256, 84, dtype=np.uint8)
+    q2k[80:84] = np.frombuffer(_half_bytes(0.5, 0.25), np.uint8)
+    q3k = rng.integers(0, 256, 110, dtype=np.uint8)
+    q3k[108:110] = np.frombuffer(_half_bytes(0.5), np.uint8)
+    q5k = rng.integers(0, 256, 176, dtype=np.uint8)
+    q5k[0:4] = np.frombuffer(_half_bytes(0.5, 0.25), np.uint8)
+    p = _write_gguf(tmp_path / "kk.gguf", [],
+                    [("a", (256,), 10, q2k.tobytes()),
+                     ("b", (256,), 11, q3k.tobytes()),
+                     ("c", (256,), 13, q5k.tobytes())])
+    _, t = read_gguf(p)
+    np.testing.assert_allclose(t["a"], _ref_q2_K(q2k), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(t["b"], _ref_q3_K(q3k), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(t["c"], _ref_q5_K(q5k), rtol=1e-6, atol=1e-6)
+
+
+def _ref_nibble_lut(blk, lut, scale, start=2):
+    d = np.float32(scale)
+    qs = blk[start:]
+    y = np.empty(32, np.float32)
+    for j in range(16):
+        y[j] = d * lut[int(qs[j]) & 0xF]
+        y[j + 16] = d * lut[int(qs[j]) >> 4]
+    return y
+
+
+def test_iq4_nl_and_mxfp4_decode(tmp_path):
+    iq4 = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53,
+                    69, 89, 113], np.float32)      # ggml-common.h
+    mx4 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
+                   np.float32)                    # e2m1 doubled
+    rng = np.random.default_rng(2)
+    iqb = rng.integers(0, 256, 18, dtype=np.uint8)
+    iqb[0:2] = np.frombuffer(_half_bytes(0.25), np.uint8)
+    mxb = rng.integers(0, 256, 17, dtype=np.uint8)
+    mxb[0] = 127                                  # E8M0: 2^-1
+    p = _write_gguf(tmp_path / "l.gguf", [],
+                    [("iq", (32,), 20, iqb.tobytes()),
+                     ("mx", (32,), 39, mxb.tobytes())])
+    _, t = read_gguf(p)
+    np.testing.assert_allclose(t["iq"], _ref_nibble_lut(iqb, iq4, 0.25), rtol=1e-7)
+    np.testing.assert_allclose(t["mx"], _ref_nibble_lut(mxb, mx4, 0.5, start=1),
+                               rtol=1e-7)

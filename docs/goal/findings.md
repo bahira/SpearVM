@@ -116,6 +116,17 @@ the suite; the CI run on the pushed commit re-verifies them on ubuntu.
 | int8 shortlist + adaptive-K exact rescore (`spur_math/shortlist.py`) | certified rows never disagree with the full exact argmax, K doubles on an adversarial row and still finds the exact max, a fixed K fails that row (the N-06 lesson pinned), with `Kmax` capped it says certified=False honestly | doubling is global: one hard row over-allocates K for the other pending rows (cost, not correctness) |
 | Cross-ISA invariant protocol (`tests/test_isa_invariant.py`) | the same property test runs against whichever path the CPU dispatches to; exact equality with the int64 reference is the pass criterion for any ISA |
 
+## Infra round 4: the omega-inference leftovers + CORTEX transfers (branch `audit/combo-exact-attn`)
+
+| Item | What was verified | Residual risk |
+|---|---|---|
+| Support/CDF certificates (`spur_math/support_cert.py`) | 250 exhaustive boxes (n=4, weights 0..3) cross-checked against brute force for every top-k subset, nucleus subset at p in {1/4, 1/2, 3/4, 1} and every (j, u) inverse-CDF pair, both directions (no false certificate, complete when brute force agrees); a one-off 2000-box run passed | nucleus math assumes nonnegative masses; `p == 1` means the untruncated support |
+| Deterministic counter gate (`spur_math/counters.py`) | a regressed counter raises naming it; equal/improved passes; tol absorbs a small increase; missing counters are ignored; `--update` rewrites the baseline; the CLI exits 1 then 0 | counters must be numbers; the gate is only as good as the counters fed to it |
+| Adaptive acquisition (`MarginModel.acquire`) | correctness vs the dense argmax and `verify()`; retained values never re-read, invalidated ones exactly once; deterministic. Measured (300 seeds, 4 classes x 6 features): fixed 6.0000 vs greedy 5.9933 mean reads | the ~18x from omega-inference does NOT transfer: on dense random integer models almost every feature must be read, greedy saves ~0.1-1% (never worse); larger only on sparse weights (~11%, scratch probe) |
+| Missing GGML decoders (`gguf.py`: Q2_K, Q3_K, Q5_K, IQ4_NL, MXFP4) | each against a per-element reference written from llama.cpp's `dequantize_row_*` (Q2_K/Q3_K/Q5_K) or the ggml LUTs (IQ4_NL/MXFP4) - 10 formats total | layouts are a port, not cross-checked against llama.cpp's binary output |
+| Statistical core (`spur_math/stats.py`) | permutation floor 1/(n_perm+1), ~5% of noise tests below 0.05 over 20 seeds; Haar Q^T Q = I at 1e-12; Holm classic example matched by hand; Wilson vs scipy at 1e-8; McNemar vs `scipy.stats.binomtest` | permutation is Monte Carlo (seed-deterministic); Holm rejects on `<= alpha` |
+| Spectral audit (`spur_math/spectral.py`) | isotropic pr_ratio 1.001; rank-4 data 0.057 (0.060 z-scored, 0.032 ablated); all-zero activations -> 'erased', NOT 'collapsed'; a thin shell -> 'collapsed'; `strict_full_rank` False when N <= d | Fisher SNR is mean-to-dispersion; `mp_eigs` is a draw, not the analytic density |
+
 ## The honest lessons
 
 1. **The KV cache is the foundation.** Every technique surveyed (MLA,

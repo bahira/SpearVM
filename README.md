@@ -118,7 +118,11 @@ From the technique-synthesis track ([`docs/goal/findings.md`](docs/goal/findings
 | `.xnt` interop (xeno container) | `spur_math/xnt.py` reads/writes XNT1 (`magic | u32 hlen | JSON | blobs`), zero-copy mmap; `bf16` entries go through xeno_py's v7 codec when it is installed (roundtrip verified locally), else refused by name; xeno's own `qwen4_xnt` reader reads our shard | raw entries on CI; bf16 needs xeno_py |
 | Real-model sidecar + llama.cpp | Qwen2.5-0.5B-Instruct q4_k_m (491 MB) on CI: sidecar ratio 1.0001 (a quantized model has no bf16 tensors), rebuild sha256 exact; llama.cpp generates **identical text** from the rebuilt file, 28.61 vs 29.13 tok/s | validated end to end |
 | BF16 dtype kernels | widening exact on all 65536 bit patterns, RNE narrowing matches xeno_py's formula, GEMV backward vs finite differences, a bf16-storage MLP trains; the GEMV is 0.53-0.96x numpy BLAS (slower - honest, weight-bound) | correct, not faster |
-| GGUF quantized decoders | Q4_0/Q8_0/Q4_K/Q6_K dequantized against independent references; a real Qwen q4_k_m model is fully read in CI | layouts ported from ggml-quants.c |
+| GGUF quantized decoders | Q4_0/Q5_0/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/MXFP4 dequantized against independent per-element references; a real Qwen q4_k_m model is fully read in CI | layouts ported from ggml-quants.c |
+| Statistics | `spur_math/stats.py`: paired sign-flip permutation, Haar orthogonal null, Holm-Bonferroni, Wilson CI, exact McNemar - cross-checked against scipy |
+| Spectral audit | `spur_math/spectral.py`: matched Marchenko-Pastur null, participation-ratio ratio, collapse-vs-erasure regime audit (a low PR from zeroing is NOT reported as success) |
+| Counter gate | `spur_math/counters.py`: CI gate on deterministic counters (reads/evals/pages), never timings |
+| Support certificates | `spur_math/support_cert.py`: exact integer certificates for top-k / top-p / inverse-CDF truncation |
 | int8 KV cache in MiniGPT | `kv_int8=True`: >3x smaller cache, bounded logit drift, same top-1, RoPE+window supported | approximate, bounded not exact |
 | MoE top-k router | top-1 == best expert, top-n == dense mixture, f64 gradcheck, deterministic load | standard gate-only router gradient |
 | int8 shortlist + adaptive K | certified rows never miss the exact argmax, K grows on adversarial rows, a fixed K fails (N-06) | global K doubling costs extra work |

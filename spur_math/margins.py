@@ -63,6 +63,23 @@ class MarginModel:
         return all(b == a or (row[b] is not None and row[b] > 0)
                    for b in range(len(row)))
 
+    def _swing(self, T, j):
+        """Cheap impact estimate for reading feature j: the pairwise margin
+        movement it can still cause, weighted toward unresolved pairs."""
+        col = [row[j] for row in self.weights]
+        total = 0
+        for a in range(self.n_classes):
+            for b in range(a + 1, self.n_classes):
+                d = col[a] - col[b]
+                if not d:
+                    continue
+                m = T[a][b]
+                if m is None or m <= 0:
+                    total += abs(d)          # pair still open: full impact
+                else:
+                    total += abs(d) / (1 + m)  # already certified: only a nudge
+        return total
+
     def certify(self, obs):
         """Certificate dict, or None when no class beats every other class on
         every completion consistent with obs."""
@@ -114,3 +131,39 @@ class MarginModel:
         if any(a > b for a, b in zip(lo, hi)):
             raise ValueError("empty box")
         return self.certify({j: (lo[j], hi[j]) for j in range(self.n_features)})
+
+    def acquire(self, read, order="fixed", retained=None, invalidated=()):
+        """Read features one at a time until a class is certified.
+
+        read(j) -> the exact integer value of feature j (one read; may be
+        expensive). retained: observations already known (dict j -> value),
+        not re-read. invalidated: feature indices whose retained value must be
+        re-read. order="fixed": features in increasing index; order="greedy":
+        each step reads the feature with the largest swing (impact on the
+        tightest pairwise margin, a cheap heuristic computed from the current
+        bounds). Returns (cert or None, n_reads). The cert is a normal
+        MarginModel cert (verify() must accept it)."""
+        if order not in ("fixed", "greedy"):
+            raise ValueError("order must be 'fixed' or 'greedy'")
+        obs = self._observations({} if retained is None else retained)
+        for j in invalidated:
+            j = int(j)
+            if not 0 <= j < self.n_features:
+                raise ValueError(f"feature {j} out of range")
+            obs.pop(j, None)     # the retained value is no longer trusted
+        pending = [j for j in range(self.n_features) if j not in obs]
+        n_reads = 0
+        while True:
+            cert = self.certify(obs)
+            if cert is not None:
+                return cert, n_reads
+            if not pending:
+                return None, n_reads
+            if order == "fixed":
+                j = pending.pop(0)
+            else:
+                T = self._table(obs)
+                j = max(pending, key=lambda k: (self._swing(T, k), -k))
+                pending.remove(j)
+            obs[j] = (int(read(j)),) * 2
+            n_reads += 1

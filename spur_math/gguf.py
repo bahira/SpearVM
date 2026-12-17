@@ -34,8 +34,18 @@ _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f",
 _BLOCKS = {2: (32, 18),        # Q4_0:  half d; u8 qs[16]
            6: (32, 22),        # Q5_0:  half d; u8 qh[4], u8 qs[16]
            8: (32, 34),       # Q8_0:  half d; i8 qs[32]
+           10: (256, 84),     # Q2_K:  u8 scales[16], u8 qs[64], half d, half dmin
+           11: (256, 110),    # Q3_K:  u8 hmask[32], u8 qs[64], u8 scales[12], half d
            12: (256, 144),    # Q4_K:  half d, half dmin, u8 scales[12], u8 qs[128]
-           14: (256, 210)}    # Q6_K:  u8 ql[128], u8 qh[64], i8 scales[16], half d
+           13: (256, 176),    # Q5_K:  half d, half dmin, u8 scales[12], u8 qh[32], u8 qs[128]
+           14: (256, 210),    # Q6_K:  u8 ql[128], u8 qh[64], i8 scales[16], half d
+           20: (32, 18),       # IQ4_NL: half d; u8 qs[16], 4-bit LUT values
+           39: (32, 17)}       # MXFP4:  u8 e (E8M0); u8 qs[16], 4-bit LUT values
+
+_IQ4NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53,
+                   69, 89, 113], np.float32)          # ggml-common.h kvalues_iq4nl
+_MXFP4 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
+                  np.float32)                        # e2m1 (doubled), kvalues_fp4
 
 
 def _half_to_f32(h):
@@ -112,6 +122,95 @@ def _dequant(ttype, raw):
                 out[:, base + l + 64] = (d * sc[:, is_ + 4].astype(np.float32)) * (q3 - 32)
                 out[:, base + l + 96] = (d * sc[:, is_ + 6].astype(np.float32)) * (q4 - 32)
         return out.ravel()
+    if ttype == 10:                                  # Q2_K
+        b = raw.reshape(-1, 84)
+        sc = b[:, 0:16].astype(np.int32)
+        qs = b[:, 16:80].astype(np.int32)
+        d = _half_to_f32(b[:, 80:82])
+        dmin = _half_to_f32(b[:, 82:84])
+        out = np.empty((b.shape[0], 256), np.float32)
+        k = 0
+        for n in range(2):
+            q = qs[:, n * 32:(n + 1) * 32]
+            for j in range(4):
+                for hf in range(2):
+                    s = sc[:, k]
+                    k += 1
+                    dl = (d * (s & 0xF).astype(np.float32))[:, None]
+                    ml = (dmin * (s >> 4).astype(np.float32))[:, None]
+                    v = (q[:, hf * 16:(hf + 1) * 16] >> (2 * j)) & 3
+                    o = n * 128 + (2 * j + hf) * 16
+                    out[:, o:o + 16] = dl * v - ml
+        return out.ravel()
+    if ttype == 11:                                  # Q3_K
+        b = raw.reshape(-1, 110)
+        hm = b[:, 0:32].astype(np.int32)
+        qs = b[:, 32:96].astype(np.int32)
+        w = np.ascontiguousarray(b[:, 96:108]).view("<u4").astype(np.uint32)
+        d = _half_to_f32(b[:, 108:110])
+        km1, km2 = np.uint32(0x03030303), np.uint32(0x0f0f0f0f)
+        a0 = (w[:, 0] & km2) | (((w[:, 2] >> 0) & km1) << 4)
+        a1 = (w[:, 1] & km2) | (((w[:, 2] >> 2) & km1) << 4)
+        a2 = ((w[:, 0] >> 4) & km2) | (((w[:, 2] >> 4) & km1) << 4)
+        a3 = ((w[:, 1] >> 4) & km2) | (((w[:, 2] >> 6) & km1) << 4)
+        words = np.stack([a0, a1, a2, a3], axis=1)   # (nb, 4) u32
+        sc = np.empty((b.shape[0], 16), np.int32)    # int8 view, as the C
+        for i in range(16):
+            sc[:, i] = ((words[:, i // 4] >> np.uint32(8 * (i % 4)))
+                        & np.uint32(0xFF)).astype(np.int8)
+        out = np.empty((b.shape[0], 256), np.float32)
+        k = 0
+        m = 1
+        for n in range(2):
+            q = qs[:, n * 32:(n + 1) * 32]
+            for j in range(4):
+                for hf in range(2):
+                    dl = d * (sc[:, k] - 32).astype(np.float32)
+                    k += 1
+                    low = (q[:, hf * 16:(hf + 1) * 16] >> (2 * j)) & 3
+                    hb = (hm[:, hf * 16:(hf + 1) * 16] & m) != 0
+                    v = low - np.where(hb, 0, 4)
+                    o = n * 128 + (2 * j + hf) * 16
+                    out[:, o:o + 16] = dl[:, None] * v
+                m <<= 1
+        return out.ravel()
+    if ttype == 13:                                  # Q5_K
+        b = raw.reshape(-1, 176)
+        d = _half_to_f32(b[:, 0:2])
+        dmin = _half_to_f32(b[:, 2:4])
+        sc = b[:, 4:16].astype(np.int32)
+        qh = b[:, 16:48].astype(np.int32)
+        ql = b[:, 48:176].astype(np.int32)
+        out = np.empty((b.shape[0], 256), np.float32)
+        u = (1, 2)
+        for it in range(4):
+            for hf in range(2):
+                j = 2 * it + hf
+                if j < 4:
+                    s, m = sc[:, j] & 63, sc[:, j + 4] & 63
+                else:
+                    s = (sc[:, j + 4] & 0xF) | ((sc[:, j - 4] >> 6) << 4)
+                    m = (sc[:, j + 4] >> 4) | ((sc[:, j] >> 6) << 4)
+                q = ql[:, it * 32:(it + 1) * 32]
+                v = (q >> 4) if hf else (q & 0xF)
+                v = v + np.where(qh & u[hf], 16, 0)   # qh does not advance
+                out[:, it * 64 + hf * 32:it * 64 + hf * 32 + 32] = (
+                    (d * s.astype(np.float32))[:, None] * v
+                    - (dmin * m.astype(np.float32))[:, None])
+            u = (u[0] << 2, u[1] << 2)
+        return out.ravel()
+    if ttype == 20:                                  # IQ4_NL
+        b = raw.reshape(-1, 18)
+        d = _half_to_f32(b[:, 0:2])
+        qs = b[:, 2:]
+        return (np.concatenate([_IQ4NL[qs & 0xF], _IQ4NL[qs >> 4]],
+                              axis=1) * d[:, None]).ravel()
+    if ttype == 39:                                  # MXFP4
+        b = raw.reshape(-1, 17)
+        d = np.ldexp(np.float32(1.0), b[:, 0].astype(np.int32) - 128)  # E8M0
+        qs = b[:, 1:]
+        return (np.concatenate([_MXFP4[qs & 0xF], _MXFP4[qs >> 4]],
+                              axis=1) * d[:, None]).ravel()
     raise ValueError("not a quantized type")
 
 
