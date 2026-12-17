@@ -85,11 +85,16 @@ def test_xnt_sha256_matches_xeno_digest(tmp_path):
 @pytest.mark.skipif(not os.path.isdir(XENO), reason="xeno repo not present")
 def test_xnt_read_by_xeno_reader(tmp_path):
     """Cross-check: xeno's own qwen4_xnt reader opens our shard."""
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     import sys
     sys.path.insert(0, XENO)
     try:
         import qwen4_xnt as qx
+        try:
+            import xeno_py  # noqa: F401
+            has_xp = True
+        except ImportError:
+            has_xp = False
     finally:
         sys.path.remove(XENO)
     rng = np.random.default_rng(1)
@@ -108,9 +113,7 @@ def test_xnt_read_by_xeno_reader(tmp_path):
             np.testing.assert_array_equal(got, arrays[e["name"]])
         # and xeno's streaming reader yields the same tensors (raw path);
         # it needs xeno_py's native module, so only when that is installed
-        try:
-            import xeno_py  # noqa: F401
-        except ImportError:
+        if not has_xp:
             pytest.skip("xeno_py not installed: streaming reader not exercised")
         names = [n for n, _ in qx.iter_xnt_tensors(p)]
         assert names == ["w", "b"]
