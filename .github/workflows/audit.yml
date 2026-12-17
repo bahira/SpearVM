@@ -154,10 +154,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag=$(gh release view --repo ggml-org/llama.cpp --json tagName --jq .tagName)
-          name=$(gh release view --repo ggml-org/llama.cpp --json assets --jq '.assets[].name' | grep 'bin-ubuntu-x64.zip' | head -1)
-          echo "llama.cpp $tag asset $name"
-          curl -L --fail -o llama.zip "https://github.com/ggml-org/llama.cpp/releases/download/$tag/$name"
-          unzip -q llama.zip -d llama
+          ntag=$(gh release download "$tag" --repo ggml-org/llama.cpp --pattern nightly-tag.txt --output -)
+          name=$(gh release view "$ntag" --repo ggml-org/llama.cpp --json assets --jq '.assets[].name' | grep 'bin-ubuntu-x64.tar.gz' | head -1)
+          echo "llama.cpp $ntag asset $name"
+          curl -L --fail -o llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/$ntag/$name"
+          mkdir -p llama && tar xzf llama.tar.gz -C llama
           find llama -name 'llama-cli' -type f
 
       - name: Sidecar on a real model + tokens/s
