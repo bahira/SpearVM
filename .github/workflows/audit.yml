@@ -102,3 +102,53 @@ jobs:
       - name: PHOTON full hierarchy bench (quality, cache, speed)
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_photon_full.py
+
+      - name: Fused attention + GQA + int8 KV bench
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_attn.py
+
+      - name: BPE tokenizer bench
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_tokenizer.py
+
+      - name: Scale bench (~1M params, ctx 256) + perf registry
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_scale.py perf_registry.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: perf-registry
+          path: branch/perf_registry.json
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Build sdist + wheel
+        run: |
+          pip install build numpy
+          python -m build --sdist --wheel
+
+      - name: Install the wheel in a clean venv and run the kernels
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*.whl
+          /tmp/venv/bin/python - <<'PY'
+          import numpy as np, spur_math as s
+          x = np.linspace(-2, 2, 9, dtype=np.float32)
+          print("gelu", s.gelu(x)[:3])
+          q = np.ones((1, 2, 1, 4), np.float32)
+          y, _ = s.attn_kernel(q, q, q)
+          print("attn", y.ravel())
+          v, i = s.topk(np.arange(8, dtype=np.float32), 3)
+          print("topk", v, i)
+          from spur_math.transformer import MiniGPT
+          m = MiniGPT(vocab=8, ctx=4, d=8, heads=2, hidden=12, seed=0)
+          loss, _ = m.loss_and_grads(np.zeros((1, 4), int), np.zeros((1, 4), int))
+          print("checkpoint", round(float(loss), 4))
+          PY

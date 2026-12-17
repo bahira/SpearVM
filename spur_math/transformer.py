@@ -21,8 +21,8 @@ import json
 
 import numpy as np
 
-from . import (adam_update, gelu_backward, gelu_erf, layernorm, matmul_nt,
-               matmul_nt_gelu_train, softmax)
+from . import (adam_update, attn_kernel, gelu_backward, gelu_erf, layernorm,
+               matmul_nt, matmul_nt_gelu_train, softmax, topk)
 from .linear_attn import linear_attn as _linear_attn
 from .linear_attn import linear_attn_backward as _linear_attn_backward
 
@@ -59,13 +59,19 @@ def _parse_attn(attn):
 class MiniGPT:
     def __init__(self, vocab, ctx=32, d=64, heads=2, hidden=128, seed=0,
                  dtype=np.float32, attn="softmax", kv_rank=None, window=None,
-                 pos="learned", train_bases=False):
+                 pos="learned", train_bases=False, n_kv_heads=None):
         assert d % heads == 0
         assert pos in ("learned", "rope")
         if window is not None:
             assert 1 <= window <= ctx
         self.vocab, self.ctx, self.d = vocab, ctx, d
         self.heads, self.h, self.dh = heads, heads, d // heads
+        self.hkv = int(n_kv_heads or heads)
+        assert self.h % self.hkv == 0, "n_kv_heads must divide heads"
+        if self.hkv != self.h:
+            assert all(a == "softmax" for a in _parse_attn(attn)), \
+                "GQA/MQA is implemented for softmax layers only"
+            assert kv_rank is None, "GQA is not combined with kv_rank"
         self.hidden = hidden
         self.attn_layers = _parse_attn(attn)
         self.n_layers = L = len(self.attn_layers)
@@ -100,8 +106,8 @@ class MiniGPT:
             p.update({
                 f"ln1_g.{i}": np.ones(d, dt), f"ln1_b.{i}": np.zeros(d, dt),
                 f"Wq.{i}": rnd(d, d, scale=1 / np.sqrt(d)),
-                f"Wk.{i}": rnd(d, d, scale=1 / np.sqrt(d)),
-                f"Wv.{i}": rnd(d, d, scale=1 / np.sqrt(d)),
+                f"Wk.{i}": rnd(self.hkv * self.dh, d, scale=1 / np.sqrt(d)),
+                f"Wv.{i}": rnd(self.hkv * self.dh, d, scale=1 / np.sqrt(d)),
                 f"Wo.{i}": rnd(d, d, scale=1 / np.sqrt(d)),
                 f"ln2_g.{i}": np.ones(d, dt), f"ln2_b.{i}": np.zeros(d, dt),
                 f"W1.{i}": rnd(hidden, d, scale=np.sqrt(2 / d)),
@@ -162,13 +168,18 @@ class MiniGPT:
         return self._mask_cache[t]
 
     def _attn(self, q, k, v, t_past=0, keep_probs=True, window=None, start=0):
-        """Causal attention of (B, T, h, dh) queries over (B, T_all, h, dh)
-        keys/values. Query t_past+i may attend to key j (absolute) <= t_past+i,
-        and to j > t_past+i-window when `window` bounds the context; the keys
-        start at absolute position `start` (a truncated cache).
+        """Causal attention of (B, T, h, dh) queries over (B, T_all, hkv, dh)
+        keys/values (hkv a divisor of h: GQA/MQA). Query t_past+i may attend
+        to key j (absolute) <= t_past+i, and to j > t_past+i-window when
+        `window` bounds the context; the keys start at absolute position
+        `start` (a truncated cache). float32 runs the fused C kernel.
         Returns (out (B, T, h, dh), probs (B, h, T, T_all) or None)."""
+        if self.dtype == np.float32:
+            return attn_kernel(q, k, v, self.scale, t_past, start,
+                               window or 0, keep_probs)
         B, T, h, dh = q.shape
         T_all = k.shape[1]
+        group = h // k.shape[2]
         out = np.empty((B, T, h, dh), self.dtype)
         probs = np.empty((B, h, T, T_all), self.dtype) if keep_probs else None
         rows = np.arange(T)[:, None] + t_past
@@ -178,12 +189,13 @@ class MiniGPT:
             future |= cols <= rows - window
         for b in range(B):
             for hh in range(h):
-                s = matmul_nt(q[b, :, hh], k[b, :, hh]) * self.scale  # (T, T_all)
+                kh = k[b, :, hh // group, :]
+                s = matmul_nt(q[b, :, hh], kh) * self.scale  # (T, T_all)
                 s[future] = -1e30
                 pb = softmax(s)
                 if keep_probs:
                     probs[b, hh] = pb
-                out[b, :, hh] = matmul_nt(pb, _contig(v[b, :, hh].T))
+                out[b, :, hh] = matmul_nt(pb, _contig(v[b, :, hh // group, :].T))
         return out, probs
 
     def _proj(self, x, D):
@@ -292,8 +304,8 @@ class MiniGPT:
                            p[f"ln1_b.{i}"], self.eps).reshape(B, T, self.d)
 
             q = matmul_nt(x1.reshape(-1, self.d), p[f"Wq.{i}"]).reshape(B, T, self.h, self.dh)
-            k = matmul_nt(x1.reshape(-1, self.d), p[f"Wk.{i}"]).reshape(B, T, self.h, self.dh)
-            v = matmul_nt(x1.reshape(-1, self.d), p[f"Wv.{i}"]).reshape(B, T, self.h, self.dh)
+            k = matmul_nt(x1.reshape(-1, self.d), p[f"Wk.{i}"]).reshape(B, T, self.hkv, self.dh)
+            v = matmul_nt(x1.reshape(-1, self.d), p[f"Wv.{i}"]).reshape(B, T, self.hkv, self.dh)
             if self.pos == "rope":
                 q = self._rope(q, t_past)
                 k = self._rope(k, t_past)
@@ -457,23 +469,27 @@ class MiniGPT:
             dq, dk, dv = _linear_attn_backward(c["q"], c["k"], c["v"],
                                               c["concat"], dconcat)
         else:
+            group = self.h // self.hkv
             dq = np.zeros((B, T, self.h, self.dh), self.dtype)
-            dk = np.zeros_like(dq)
-            dv = np.zeros_like(dq)
+            dk = np.zeros((B, T, self.hkv, self.dh), self.dtype)
+            dv = np.zeros_like(dk)
             for b in range(B):
                 for hh in range(self.h):
+                    hk = hh // group
                     pb = c["probs"][b, hh]
                     do = dconcat[b, :, hh]
-                    dp = matmul_nt(do, c["v"][b, :, hh])           # dO . V^T
+                    dp = matmul_nt(do, c["v"][b, :, hk])           # dO . V^T
                     ds = pb * (dp - (dp * pb).sum(-1, keepdims=True))
                     ds = ds * self.scale
-                    dq[b, :, hh] = matmul_nt(ds, _contig(c["k"][b, :, hh].T))
-                    dk[b, :, hh] = matmul_nt(_contig(ds.T), _contig(c["q"][b, :, hh].T))
-                    dv[b, :, hh] = matmul_nt(_contig(pb.T), _contig(do.T))
+                    dq[b, :, hh] = matmul_nt(ds, _contig(c["k"][b, :, hk].T))
+                    dk[b, :, hk] += matmul_nt(_contig(ds.T), _contig(c["q"][b, :, hh].T))
+                    dv[b, :, hk] += matmul_nt(_contig(pb.T), _contig(do.T))
             if self.pos == "rope":              # undo the rotation
                 dq = self._rope(dq, 0, inverse=True)
                 dk = self._rope(dk, 0, inverse=True)
-        dqf, dkf, dvf = dq.reshape(-1, d), dk.reshape(-1, d), dv.reshape(-1, d)
+        dqf = dq.reshape(-1, d)
+        dkf = dk.reshape(-1, self.hkv * self.dh)
+        dvf = dv.reshape(-1, self.hkv * self.dh)
         x1f = _contig(c["x1"].reshape(-1, d).T)
         g[f"Wq.{i}"] = matmul_nt(_contig(dqf.T), x1f)
         g[f"Wk.{i}"] = matmul_nt(_contig(dkf.T), x1f)
@@ -534,19 +550,34 @@ class MiniGPT:
         return loss, g
 
     # ---- inference ----------------------------------------------------------
-    def _sample(self, logits, temperature, rng):
+    def _sample(self, logits, temperature, rng, top_k=None, top_p=None):
         logits = logits.astype(np.float64) / temperature
+        if top_k is not None and top_k < self.vocab:
+            _, idx = topk(logits.astype(np.float32), int(top_k))
+            keep = np.zeros(self.vocab, bool)
+            keep[idx] = True
+            logits = np.where(keep, logits, -np.inf)
         pr = np.exp(logits - logits.max())
         pr /= pr.sum()
+        if top_p is not None and top_p < 1.0:
+            order = np.argsort(-pr)
+            cum = np.cumsum(pr[order])
+            cut = int(np.searchsorted(cum, top_p) + 1)
+            keep = np.zeros(self.vocab, bool)
+            keep[order[:max(1, cut)]] = True
+            pr = np.where(keep, pr, 0.0)
+            pr /= pr.sum()
         return int(rng.choice(self.vocab, p=pr))
 
-    def generate(self, seed_text, n_tokens=120, temperature=0.8, seed=0, use_cache=True):
+    def generate(self, seed_text, n_tokens=120, temperature=0.8, seed=0,
+                 use_cache=True, top_k=None, top_p=None):
         """Sample n_tokens chars over a sliding window of at most ctx tokens.
         With use_cache each step only processes the newest token against the
         cached keys/values. Learned absolute position embeddings go stale
         when the window slides, so the cache is dropped and the prefix
         recomputed; with pos='rope' positions are rotations, so the cache
-        survives the slide (bounded at ctx or window) and stays exact."""
+        survives the slide (bounded at ctx or window) and stays exact.
+        top_k / top_p truncate the sampling distribution."""
         assert self.chars is not None, "vocabulary unknown: set model.chars first"
         rng = np.random.default_rng(seed)
         idx = {ch: i for i, ch in enumerate(self.chars)}
@@ -557,7 +588,7 @@ class MiniGPT:
               for _ in self.attn_layers] if use_cache else None
         logits = self._forward(np.asarray([hist]), kv=kv)[0][-1]
         for _ in range(n_tokens):
-            tok = self._sample(logits, temperature, rng)
+            tok = self._sample(logits, temperature, rng, top_k, top_p)
             out.append(self.chars[tok])
             hist.append(tok)
             if len(hist) > self.ctx:
@@ -571,11 +602,64 @@ class MiniGPT:
                 logits = self._forward(np.asarray([hist]))[0][-1]
         return "".join(out)
 
+    def generate_batch(self, seed_texts, n_tokens=120, temperature=0.8,
+                       seed=0, use_cache=True, top_k=None, top_p=None):
+        """Sample several sequences in one batched forward per step.
+
+        Sequence i draws from rng seed+i, so its output equals
+        generate(seed_texts[i], seed=seed+i) whenever the prompts have equal
+        length (unequal lengths are run in their own length group, so the
+        batched result stays exact)."""
+        outs = [None] * len(seed_texts)
+        groups = {}
+        for i, s in enumerate(seed_texts):
+            groups.setdefault(len(s), []).append(i)
+        for idxs in groups.values():
+            res = self._generate_group([seed_texts[i] for i in idxs], n_tokens,
+                                       temperature, seed, idxs, use_cache,
+                                       top_k, top_p)
+            for i, r in zip(idxs, res):
+                outs[i] = r
+        return outs
+
+    def _generate_group(self, seeds, n_tokens, temperature, base_seed, idxs,
+                        use_cache, top_k, top_p):
+        assert self.chars is not None, "vocabulary unknown: set model.chars first"
+        rngs = [np.random.default_rng(base_seed + i) for i in idxs]
+        tokmap = {ch: i for i, ch in enumerate(self.chars)}
+        B = len(seeds)
+        hists = [[tokmap.get(ch, 0) for ch in s[-self.ctx:]] or [0]
+                 for s in seeds]
+        out = [list(s) for s in seeds]
+        use_cache = use_cache and all(a == "softmax" for a in self.attn_layers)
+        kv = [{"pos": 0, "k": None, "v": None, "start": 0}
+              for _ in self.attn_layers] if use_cache else None
+        logits = self._forward(np.asarray(hists), kv=kv)[0]
+        logits = logits.reshape(B, -1, self.vocab)[:, -1]
+        for _ in range(n_tokens):
+            toks = [self._sample(logits[b], temperature, rngs[b], top_k, top_p)
+                    for b in range(B)]
+            for b in range(B):
+                out[b].append(self.chars[toks[b]])
+                hists[b].append(toks[b])
+            if len(hists[0]) > self.ctx:
+                for h in hists:
+                    h.pop(0)
+                if self.pos != "rope":
+                    kv = None
+            if kv is not None:
+                logits = self._forward(np.asarray([[t] for t in toks]),
+                                       kv=kv)[0]
+            else:
+                logits = self._forward(np.asarray(hists))[0]
+            logits = logits.reshape(B, -1, self.vocab)[:, -1]
+        return ["".join(o) for o in out]
+
     # ---- checkpoints --------------------------------------------------------
     def config(self):
         return {"vocab": self.vocab, "ctx": self.ctx, "d": self.d,
                 "heads": self.heads, "hidden": self.hidden,
-                "dtype": self.dtype.name,
+                "dtype": self.dtype.name, "n_kv_heads": self.hkv,
                 "attn": "".join("s" if a == "softmax" else "l"
                                for a in self.attn_layers),
                 "kv_rank": self.kv_rank, "window": self.window,
@@ -603,6 +687,39 @@ class MiniGPT:
                 m.Dk = np.array(z["Dk"], dtype=m.dtype)
                 m.Dv = np.array(z["Dv"], dtype=m.dtype)
         vocab = str(z["vocab"])
+        m.chars = list(vocab) if vocab else None
+        return m
+
+    def save_mmap(self, path):
+        """Checkpoint in the mmap container (`checkpoint.py`): 64-byte header
+        with a CRC32, zero-copy `load_mmap()`. Same content as save()."""
+        from .checkpoint import save
+        extra = ({"Dk": self.Dk, "Dv": self.Dv}
+                 if self.kv_rank is not None and not self.train_bases else {})
+        arrays = {"p_" + k: v for k, v in self.params.items()}
+        arrays.update(extra)
+        return save(path, arrays, meta={
+            "config": self.config(),
+            "vocab": "".join(self.chars) if self.chars else ""})
+
+    @classmethod
+    def load_mmap(cls, path, mmap=True):
+        """Load a save_mmap() checkpoint; the weights stay memmap views when
+        mmap=True (read-only: Adam copies before its first update)."""
+        from .checkpoint import load
+        arrays, meta = load(path, mmap=mmap)
+        cfg = dict(meta["config"])
+        cfg["dtype"] = np.dtype(cfg["dtype"])
+        m = cls(**cfg)
+        for k in list(m.params):
+            a = arrays["p_" + k]
+            m.params[k] = a if a.dtype == m.dtype else np.asarray(a, dtype=m.dtype)
+        if m.kv_rank is not None:
+            if m.train_bases:
+                m.Dk, m.Dv = m.params["Dk"], m.params["Dv"]
+            else:
+                m.Dk, m.Dv = arrays["Dk"], arrays["Dv"]
+        vocab = meta.get("vocab", "")
         m.chars = list(vocab) if vocab else None
         return m
 

@@ -515,3 +515,59 @@ def linear_attn_kernel(q, k, v, eps=1e-6, normalize=True):
                      v.ctypes.data_as(_PF), out.ctypes.data_as(_PF),
                      B, T, h, hd, float(eps), 1 if normalize else 0)
     return out
+
+
+_attn_f32 = _dll.spur_attn_f32
+_attn_f32.argtypes = ([_PF] * 5 + [ctypes.c_longlong] * 6
+                      + [ctypes.c_float] + [ctypes.c_longlong] * 3)
+_attn_f32.restype = None
+
+
+def attn_kernel(q, k, v, scale=None, t_past=0, start=0, window=0,
+                want_probs=False):
+    """Fused causal attention in the SpearVM C kernel (float32):
+    out = softmax(scale . q k^T + mask) v.
+
+    q: (B, T, H, dh); k, v: (B, T_all, Hkv, dh) with Hkv a divisor of H
+    (GQA/MQA: query head h reads kv head h // (H/Hkv)). Query row t is at
+    absolute position t_past+t, cache column j at start+j, and a key is
+    visible when abs_k <= abs_q and abs_k > abs_q - window (0 = no lower
+    bound). dh <= 64. Returns (out (B,T,H,dh), probs (B,H,T,T_all) or None)."""
+    q = np.ascontiguousarray(q, dtype=np.float32)
+    k = np.ascontiguousarray(k, dtype=np.float32)
+    v = np.ascontiguousarray(v, dtype=np.float32)
+    assert q.ndim == k.ndim == v.ndim == 4
+    B, T, H, dh = q.shape
+    T_all, Hkv = k.shape[1], k.shape[2]
+    assert k.shape[0] == v.shape[0] == B and k.shape[3] == v.shape[3] == dh
+    assert H % Hkv == 0, "kv heads must divide query heads"
+    assert dh <= 64, "spur_attn_f32 supports dh <= 64"
+    if scale is None:
+        scale = 1.0 / np.sqrt(dh)
+    out = np.empty((B, T, H, dh), np.float32)
+    probs = np.empty((B, H, T, T_all), np.float32) if want_probs else None
+    pp = probs.ctypes.data_as(_PF) if probs is not None else None
+    _attn_f32(q.ctypes.data_as(_PF), k.ctypes.data_as(_PF),
+              v.ctypes.data_as(_PF), out.ctypes.data_as(_PF), pp,
+              B, T, T_all, H, Hkv, dh, float(scale),
+              int(t_past), int(start), int(window))
+    return out, probs
+
+
+_topk_f32 = _dll.spur_topk_f32
+_topk_f32.argtypes = [_PF, ctypes.c_longlong, ctypes.c_longlong, _PF,
+                      ctypes.POINTER(ctypes.c_longlong)]
+_topk_f32.restype = None
+
+
+def topk(x, k):
+    """Top-k values and indices (descending, ties by smaller index) in the
+    SpearVM C kernel: O(n log k), no full sort. NaN is skipped; missing slots
+    come back as (-inf, -1). Returns (vals, idx)."""
+    x = np.ascontiguousarray(x, dtype=np.float32).ravel()
+    k = max(0, min(int(k), x.size))
+    vals = np.empty(k, np.float32)
+    idx = np.empty(k, np.int64)
+    _topk_f32(x.ctypes.data_as(_PF), x.size, k, vals.ctypes.data_as(_PF),
+              idx.ctypes.data_as(ctypes.POINTER(ctypes.c_longlong)))
+    return vals, idx

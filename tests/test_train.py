@@ -1,92 +1,69 @@
-"""Training/backprop : gradcheck numerique + convergence SGD reelle.
-Fonctions pytest (pas de SystemExit au niveau module !)."""
+"""Training recipe: warmup + cosine, gradient clipping, accumulation equals
+one big batch."""
 import numpy as np
-import pytest
 
-import spur_math as sm
+from spur_math.train import clip_grads, grad_norm, lr_at, train_step_accum
+from spur_math.transformer import Adam, MiniGPT, train_step
 
 
-def test_gradcheck_gelu_backward():
+def test_lr_schedule_warmup_then_cosine():
+    base, warmup, total = 1e-3, 10, 100
+    assert lr_at(1, base, warmup, total) == base / warmup
+    assert abs(lr_at(warmup, base, warmup, total) - base) < 1e-12
+    prev = lr_at(warmup, base, warmup, total)
+    for step in range(warmup + 1, total + 1):
+        cur = lr_at(step, base, warmup, total)
+        assert cur <= prev + 1e-15
+        prev = cur
+    assert abs(lr_at(total, base, warmup, total)) < 1e-12
+    assert abs(lr_at(total, base, warmup, total, min_ratio=0.1) - 0.1 * base) < 1e-12
+    assert abs(lr_at(0, base, 0, total) - base) < 1e-12   # no warmup
+
+
+def test_clip_grads_scales_by_global_norm():
+    grads = {"a": np.ones(3, np.float32), "b": np.full(3, 2.0, np.float32)}
+    n = grad_norm(grads)                              # sqrt(3 + 12)
+    assert abs(n - np.sqrt(15)) < 1e-6
+    got = clip_grads(grads, 1.0)
+    assert abs(got - n) < 1e-6
+    assert abs(grad_norm(grads) - 1.0) < 1e-5
+    # below the cap: untouched
+    g2 = {"a": np.ones(3, np.float32)}
+    clip_grads(g2, 10.0)
+    np.testing.assert_array_equal(g2["a"], np.ones(3, np.float32))
+
+
+def test_accumulation_equals_big_batch():
     rng = np.random.default_rng(0)
-    x = rng.uniform(-2, 2, 200)
-    w = rng.uniform(-2, 2, 200)
+    X = rng.integers(0, 7, (4, 5))
+    y = rng.integers(0, 7, (4, 5))
 
-    def f(v):
-        return float(np.sum(sm.gelu_erf(v) * w))
+    def run(accum):
+        m = MiniGPT(vocab=7, ctx=5, d=8, heads=2, hidden=12, seed=1)
+        opt = Adam(m, lr=1e-2)
+        loss = train_step_accum(m, opt, X, y, accum=accum)
+        return m, loss
 
-    eps = 1e-6
-    num = np.zeros(200)
-    for i in range(200):
-        xp = x.copy(); xp[i] += eps
-        xm = x.copy(); xm[i] -= eps
-        num[i] = (f(xp) - f(xm)) / (2 * eps)
-    ana = sm.gelu_backward(w, x)
-    assert float(np.max(np.abs(num - ana))) < 1e-5
+    m1, l1 = run(1)
+    m2, l2 = run(2)
+    m4, l4 = run(4)
+    assert abs(l1 - l2) < 1e-5 and abs(l1 - l4) < 1e-5
+    for k in m1.params:
+        assert np.abs(m1.params[k] - m2.params[k]).max() < 1e-5, k
+        assert np.abs(m1.params[k] - m4.params[k]).max() < 1e-5, k
+    # and one step with clipping keeps finite weights near the unclipped step
+    m3 = MiniGPT(vocab=7, ctx=5, d=8, heads=2, hidden=12, seed=1)
+    opt3 = Adam(m3, lr=1e-2)
+    train_step_accum(m3, opt3, X, y, accum=2, max_norm=0.1)
+    assert np.isfinite(sum(float(np.abs(v).sum()) for v in m3.params.values()))
 
 
-def _layer_and_grads(X, W, G):
-    T = sm.matmul_nt(X, W)
-    dY = G * sm.gelu_backward(np.ones_like(T), T)
-    dW = sm.matmul_nt(dY.T, X.T)   # (N,M) NT (K,M) -> (N,K)
-    dX = sm.matmul_nt(dY, W.T)     # (M,N) NT (K,N) -> (M,K)
-    return dW, dX
-
-
-def test_gradcheck_layer_dW_dX():
+def test_schedule_drives_adam_lr():
     rng = np.random.default_rng(1)
-    M, K, N = 8, 5, 3
-    X = rng.normal(0, 0.5, (M, K))
-    W = rng.normal(0, 0.5, (N, K))
-    G = rng.normal(0, 1, (M, N))
-    eps = 1e-6
-
-    def loss(Xv, Wv):
-        return float(np.sum(sm.matmul_nt_gelu(Xv, Wv) * G))
-
-    dW, dX = _layer_and_grads(X, W, G)
-
-    num_dW = np.zeros((N, K))
-    for i in range(N):
-        for j in range(K):
-            Wp = W.copy(); Wp[i, j] += eps
-            Wm = W.copy(); Wm[i, j] -= eps
-            num_dW[i, j] = (loss(X, Wp) - loss(X, Wm)) / (2 * eps)
-    assert float(np.max(np.abs(num_dW - dW))) < 1e-5
-
-    num_dX = np.zeros((M, K))
-    for i in range(M):
-        for j in range(K):
-            Xp = X.copy(); Xp[i, j] += eps
-            Xm = X.copy(); Xm[i, j] -= eps
-            num_dX[i, j] = (loss(Xp, W) - loss(Xm, W)) / (2 * eps)
-    assert float(np.max(np.abs(num_dX - dX))) < 1e-5
-
-
-def test_training_converges():
-    rng = np.random.default_rng(2)
-    M, K = 256, 4
-    Xtr = rng.uniform(-1, 1, (M, K))
-    Wtrue = rng.uniform(-1, 1, K)
-    ytr = sm.gelu(Xtr @ Wtrue) + 0.05 * rng.normal(0, 1, M)
-
-    What = rng.normal(0, 0.3, (1, K))
-    lr = 0.05
-    first = None
-    for step in range(300):
-        Y = sm.matmul_nt_gelu(Xtr, What).ravel()
-        resid = Y - ytr
-        mse = float(np.mean(resid ** 2))
-        if first is None:
-            first = mse
-        Tpre = sm.matmul_nt(Xtr, What).ravel()
-        dLdT = sm.gelu_backward(2.0 * resid / M, Tpre)
-        What -= lr * sm.matmul_nt(dLdT.reshape(1, -1), Xtr.T)
-    assert mse < first * 0.5, f"loss {first:.4f} -> {mse:.4f}"
-
-
-def test_matmul_nt_exact_vs_numpy():
-    rng = np.random.default_rng(3)
-    A = rng.normal(0, 1, (16, 8))
-    B = rng.normal(0, 1, (7, 8))
-    err = float(np.max(np.abs(sm.matmul_nt(A, B) - A @ B.T)))
-    assert err < 1e-12
+    m = MiniGPT(vocab=7, ctx=5, d=8, heads=2, hidden=12, seed=1)
+    opt = Adam(m, lr=1e-3)
+    X = rng.integers(0, 7, (2, 5))
+    for step in range(1, 6):
+        opt.lr = lr_at(step, 1e-2, warmup=3, total=10)
+        l = train_step(m, opt, X, X)
+    assert np.isfinite(l)

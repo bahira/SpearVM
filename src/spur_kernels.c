@@ -1510,3 +1510,123 @@ void spur_linear_attn_f32(const float* q,const float* k,const float* v,
         }
     }
 }
+
+/* ===================== fused causal attention ============================
+   out = softmax(scale . q k^T + mask) v, in one pass, no T x T allocation
+   beyond a per-thread score row. q: (B,T,H,dh), k/v: (B,T_all,Hkv,dh) with
+   Hkv a divisor of H (GQA/MQA: q head h reads kv head h/(H/Hkv)). Query row
+   t sits at absolute position t_past+t, cache column j at start+j; a key is
+   visible when abs_k <= abs_q and abs_k > abs_q - window (window=0: no lower
+   bound). probs, when not NULL, receives the (B,H,T,T_all) softmax rows.
+   dh <= 64. */
+void spur_attn_f32(const float* q,const float* k,const float* v,float* out,
+                   float* probs,long long B,long long T,long long T_all,
+                   long long H,long long Hkv,long long dh,float scale,
+                   long long t_past,long long start,long long window){
+    if(dh>64||H<=0||Hkv<=0||H%Hkv!=0||T_all<=0) return;
+    const long long group=H/Hkv, sq=H*dh, sk=Hkv*dh;
+    #pragma omp parallel for schedule(static) if(B*H>1)
+    for(long long bh=0;bh<B*H;bh++){
+        const long long b=bh/H, h=bh%H, hk=h/group;
+        const float* qb=q+b*T*sq+h*dh;
+        const float* kb=k+b*T_all*sk+hk*dh;
+        const float* vb=v+b*T_all*sk+hk*dh;
+        float* ob=out+b*T*sq+h*dh;
+        float* sb=(probs!=NULL)?probs+(b*H+h)*T*T_all:NULL;
+        float* s=malloc(sizeof(float)*T_all);
+        if(!s) continue;
+        for(long long t=0;t<T;t++){
+            const float* qr=qb+t*sq;
+            const long long row=t_past+t;
+            float mx=-INFINITY;
+            for(long long j=0;j<T_all;j++){
+                const long long absj=start+j;
+                if(absj>row||(window>0&&absj<=row-window)){ s[j]=-INFINITY; continue; }
+                const float* kr=kb+j*sk;
+                __m256 acc=_mm256_setzero_ps();
+                long long c=0;
+                for(;c+8<=dh;c+=8)
+                    acc=_mm256_fmadd_ps(_mm256_loadu_ps(qr+c),_mm256_loadu_ps(kr+c),acc);
+                float d=hsum8(acc);
+                for(;c<dh;c++) d+=qr[c]*kr[c];
+                d*=scale;
+                s[j]=d;
+                if(d>mx) mx=d;
+            }
+            float* orow=ob+t*sq;
+            if(!(mx>-INFINITY)){          /* every key masked: no context */
+                for(long long c=0;c<dh;c++) orow[c]=0.0f;
+                if(sb) memset(sb+t*T_all,0,sizeof(float)*T_all);
+                continue;
+            }
+            float sum=0.0f;
+            for(long long j=0;j<T_all;j++){ s[j]=expf(s[j]-mx); sum+=s[j]; }
+            const float inv=1.0f/sum;
+            for(long long j=0;j<T_all;j++) s[j]*=inv;
+            if(sb) memcpy(sb+t*T_all,s,sizeof(float)*T_all);
+            for(long long c=0;c<dh;c++) orow[c]=0.0f;
+            for(long long j=0;j<T_all;j++){
+                const float p=s[j];
+                if(p==0.0f) continue;
+                const float* vr=vb+j*sk;
+                for(long long c=0;c<dh;c++) orow[c]+=p*vr[c];
+            }
+        }
+        free(s);
+    }
+}
+
+/* ============================ top-k =====================================
+   Top-k by value, descending, deterministic: equal values keep the smaller
+   index (same order as np.argsort(-x, kind="stable")[:k]). Min-heap of the
+   k best, O(n log k), no T x T or full sort. NaN is skipped; if fewer than
+   k finite values exist the tail is padded with (-INFINITY, -1). */
+static void _topk_sift(float* hv,long long* hi,long long i,long long k){
+    for(;;){
+        const long long l=2*i+1, r=l+1;
+        long long w=i;
+        if(l<k&&(hv[l]<hv[w]||(hv[l]==hv[w]&&hi[l]>hi[w]))) w=l;
+        if(r<k&&(hv[r]<hv[w]||(hv[r]==hv[w]&&hi[r]>hi[w]))) w=r;
+        if(w==i) break;
+        const float tv=hv[i]; hv[i]=hv[w]; hv[w]=tv;
+        const long long ti=hi[i]; hi[i]=hi[w]; hi[w]=ti;
+        i=w;
+    }
+}
+
+void spur_topk_f32(const float* x,long long n,long long k,float* vals,long long* idx){
+    if(k<=0||n<=0) return;
+    if(k>n) k=n;
+    float* hv=malloc(sizeof(float)*k);
+    long long* hi=malloc(sizeof(long long)*k);
+    if(!hv||!hi){ free(hv); free(hi); return; }
+    long long m=0;
+    for(long long i=0;i<n;i++){
+        const float v=x[i];
+        if(v!=v) continue;
+        if(m<k){
+            hv[m]=v; hi[m]=i;
+            long long c=m++;
+            while(c>0){                        /* sift up (root = worst kept) */
+                const long long p=(c-1)/2;
+                if(!(hv[c]<hv[p]||(hv[c]==hv[p]&&hi[c]>hi[p]))) break;
+                const float tv=hv[c]; hv[c]=hv[p]; hv[p]=tv;
+                const long long ti=hi[c]; hi[c]=hi[p]; hi[p]=ti;
+                c=p;
+            }
+        } else if(v>hv[0]||(v==hv[0]&&i<hi[0])){
+            hv[0]=v; hi[0]=i;
+            _topk_sift(hv,hi,0,k);
+        }
+    }
+    while(m<k){ hv[m]=-INFINITY; hi[m]=-1; m++; }
+    for(long long i=1;i<k;i++){                /* sort the k kept, descending */
+        const float v=hv[i]; const long long id=hi[i];
+        long long j=i-1;
+        while(j>=0&&(hv[j]<v||(hv[j]==v&&hi[j]>id))){ hv[j+1]=hv[j]; hi[j+1]=hi[j]; j--; }
+        hv[j+1]=v; hi[j+1]=id;
+    }
+    memcpy(vals,hv,sizeof(float)*k);
+    memcpy(idx,hi,sizeof(long long)*k);
+    free(hv); free(hi);
+}
