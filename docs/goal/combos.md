@@ -34,7 +34,8 @@ on the ubuntu CI runner, numpy stack): linear wins from T=128 (1.75x), 3.44x
 at 256, 6.97x at 512, 14.61x at 1024, 26.76x at 2048 - the softmax arm
 materializes T x T, so the crossover is much earlier than the hd=16 theory.
 Caveat: the softmax arm is the numpy reference, not the AVX2 kernel path.
-Quality measurement is C4's job.
+Quality measurement is C4's job. Follow-up: fused C scan kernel
+`spur_linear_attn_f32` reaches 1432x vs numpy softmax at T=2048 (see below).
 
 ## C3. Speculative decoding with an MTP-style draft head  [DONE, measured - negative speed result]
 
@@ -55,6 +56,8 @@ K grows) and the target is too cheap on CPU for the draft overhead to pay
 off. The machinery is exact and reusable; the upgrade path is a better draft
 (train longer, or MTP heads sharing the target's embeddings) and a more
 expensive target (longer ctx, where one target pass is worth more).
+Follow-up: retried with a 360-step draft and a cached-greedy baseline - still
+a loss (0.37x/0.28x/0.16x vs cached, see below).
 
 ## C4. Linear/softmax attention A/B in MiniGPT  [DONE, measured - quality cost reproduced]
 
@@ -73,7 +76,9 @@ wall dominates even at 50%. Forward at T=512 (B=2, 2 layers, CI): ss 35.5 /
 ls 31.5 / ll 27.8 ms - the linear layer is cheaper, but the block is
 GEMM-dominated. Honest conclusion: linear attention is a long-context tool,
 and the hybrid ratio that recovers quality is higher than 1:1 - a documented
-upgrade path.
+upgrade path. Follow-up: a 4-layer curve (`ssss` 3.2468 vs >= 3.6014 for any
+pattern with a linear layer) confirms one linear layer dominates the loss
+(see below).
 
 ## C5. PHOTON-lite: bounded local attention  [DONE, measured - the decoder primitive]
 
@@ -113,6 +118,9 @@ destructive (a trained MLA learns them, absorbed into Wk/Wv/Wo), so the
 cache win (dh/r: 1x / 2x / 4x / 8x smaller) costs quality until trained.
 Decode 128 tokens at ctx 64 (CI): 33.2 ms full vs 67.4 ms latent - no CPU
 speed win at this size, the extra kernel calls dominate the FLOP saving.
+Follow-up: trained bases + absorbed decode measured - absorbed is 1.56x/1.51x
+faster than the explicit latent path but still behind the full cache, and
+trained bases do not beat fixed at this budget (see below).
 
 ## C7. Exact exponent-bucket accumulation as a deterministic reduction  [DONE]
 
@@ -142,6 +150,9 @@ certificate dominates and is 6.3x loose. Plain interval subdivision gives
 **7.711e5** - 10 orders of magnitude worse (the dependency problem, exactly
 as kernel-forge measured: 2.7e-10 vs 5.9e-1). `tests/test_certify.py`
 asserts bound >= measured, bound < 100x measured and loose > 1e5 x bound.
+Follow-up: the full shipped GELU formula is certified <= 3.6425e-4 inside the
+clamp plus a 1.93e-6 tail (`certify_gelu_erf`); the algebraic activations get
+their own certificates (see below).
 
 ## Follow-up round (all DONE, CI run on `6befcee`)
 

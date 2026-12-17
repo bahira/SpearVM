@@ -21,8 +21,8 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 
 | Technique | SpearVM brick | Status | Note |
 |---|---|---|---|
-| MLA (latent KV cache) | KV cache (new) | partial | cache exists; the low-rank latent compression is missing - a natural next kernel |
-| MTP (multi-token prediction) | MiniGPT head | missing | draft heads could double as a speculative-decoding draft (see combos) |
+| MLA (latent KV cache) | `transformer.py` `kv_rank` + `_attn_latent` + `absorb` | has | latent cache (2r per position), exact at full rank, lossy below; trained bases + absorbed decode measured (C6) |
+| MTP (multi-token prediction) | `spec_decode.py` draft/verify | partial | repurposed as a speculative-decoding draft: exact output, negative speed result at this scale (C3) |
 | MoE + aux-free balancing | - | missing | out of CPU scope for now (routing kernel + gather/scatter) |
 | DSA sparse attention | - | missing | block selection needs a top-k kernel |
 
@@ -30,42 +30,42 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 
 | Technique | SpearVM brick | Status | Note |
 |---|---|---|---|
-| Lightning (linear) attention | matmul kernels | partial | pure mul/add/div: implementable on top of the existing GEMM + a cumsum |
-| Hybrid 7:1 linear/softmax | MiniGPT layers | missing | only meaningful once linear attention exists |
-| Reversal lesson (M2 = full attention) | - | note | any linear-attention port must measure quality, not just speed |
+| Lightning (linear) attention | `spur_math/linear_attn.py` + `spur_linear_attn_f32` C kernel | has | O(N) scan with exact backward, fused C kernel (C2) |
+| Hybrid 7:1 linear/softmax | `transformer.py` per-layer `attn` patterns | partial | expressible; 2-layer and 4-layer curves measured (linear wall dominates, C4); 8-layer 7:1 not run |
+| Reversal lesson (M2 = full attention) | `examples/bench_hybrid.py` | has | quality measured, not only speed |
 
 ## Fujitsu PHOTON
 
 | Technique | SpearVM brick | Status | Note |
 |---|---|---|---|
-| Chunk hierarchy (encoder/decoder) | MiniGPT blocks | missing | multi-resolution latents: a structural change on top of the block |
-| Bounded local attention (R+C-1) | `_attn` with t_past | partial | the offset-mask attention added for the KV cache is exactly the primitive a local window needs |
-| Recursive reconstruction loss | CE loss | missing | three-term loss: next-token + reconstruction + next-context |
+| Chunk hierarchy (encoder/decoder) | `spur_math/photon.py` (`PhotonLM`) | has | one coarse level: chunk encoder, causal context block, converter, local decoder |
+| Bounded local attention (R+C-1) | `transformer.py` `window=W` + truncated KV cache | has | PHOTON-lite (C5); cache bounded at `window` |
+| Recursive reconstruction loss | `PhotonLM.train_step` | has | next-token CE + reconstruction MSE + next-context MSE |
 
 ## kernel-forge (survey-forge-arch.md)
 
 | Technique | SpearVM brick | Status | Note |
 |---|---|---|---|
-| Three-semantics VM (float/exact/interval) | `spur_jit` + `autodiff` | partial | the JIT runs float code; exact rational and interval backends are missing |
-| Bernstein-hull certificate | - | missing | pure rational arithmetic; needs an interval library first |
-| Exact rational intervals + series enclosures | - | missing | reference semantics for the certified path |
-| Certified degree search + error propagation | - | missing | depends on the two above |
+| Three-semantics VM (float/exact/interval) | `spur_jit` + `certify.py` `Iv` + `certified.py` | partial | float JIT runtime; exact rational / interval paths are Python, not JIT backends |
+| Bernstein-hull certificate | `certify.py` (`bernstein_hull`, `certify_erf_rational`, `certify_gelu_erf`) | has | shipped erf rational proved <= 1.472e-4; GELU formula <= 3.6425e-4 + tail (C8) |
+| Exact rational intervals + series enclosures | `certify.py` (`Iv`, `erf_over_x_series_iv`) | has | reference semantics for the certified path |
+| Certified degree search + error propagation | `activations.py` (`certify_rational_sqrt`) | partial | certifies fixed forms; no automatic degree search |
 | Pointwise parity audit | kernel parity tests | has | `tests/test_transformer.py::test_kernels_match_numpy` is the same idea (now rounding-level) |
-| Exponent-bucket exact accumulation | numpy sums | missing | ~15 lines, gives order-free reproducible reductions |
+| Exponent-bucket exact accumulation | `spur_math/exact.py` | has | order-free exact sums/dots, Freivalds check, exact matmul audit (C7) |
 
 ## speararchitecture (survey-forge-arch.md)
 
 | Technique | SpearVM brick | Status | Note |
 |---|---|---|---|
-| Rational-sqrt SiLU/GELU (no exp/erf) | `gelu_erf` kernel | partial | a second GELU form; needs a sqrt kernel in the ISA (trivial) |
-| Algebraic Phi (CDF without erf) | - | missing | same shape as above |
-| Softplus Pade, softsign gate | - | missing | cheap activations |
-| Exact O(n) Wasserstein-1 | - | missing | one line, exact by identity |
-| Linear attention O(N) + variants | matmul | partial | see MiniMax row - same operator |
+| Rational-sqrt SiLU/GELU (no exp/erf) | `activations.py` (`silu`, `gelu`, `_rstep`) | has | implemented + certified; rejected by the fast-slot gate (slower, less accurate than `gelu_erf`) |
+| Algebraic Phi (CDF without erf) | `activations.py` (`phi`) | has | certificate <= 0.014237 on [-4, 4] |
+| Softplus Pade, softsign gate | `activations.py` (`softplus`, `tanh_indomain`, `softsign`) | has | cheap activations |
+| Exact O(n) Wasserstein-1 | `activations.py` (`wasserstein1`) | has | exact by the CDF identity |
+| Linear attention O(N) + variants | `linear_attn.py` | has | see MiniMax row - same operator (C2) |
 | Falsification ledger | `docs/goal/` itself | has | this GOAL run follows the same discipline |
-| Hall-of-Fame audit harness | kernel parity tests | partial | a generic "implement the claim verbatim and measure" harness is missing |
-| Interleaved timing / multi-seed | bench scripts | partial | `examples/bench_audit.py` A/B is the start |
-| ALU cost model | - | missing | cheap to add to the docs |
+| Hall-of-Fame audit harness | kernel parity tests + benches | partial | claims implemented verbatim and measured; still no generic harness |
+| Interleaved timing / multi-seed | `bench_activations.py`, `bench_hybrid.py` | partial | medians + 2 seeds; `fast_slot_admissible` gate implements the <3 sigma rule |
+| ALU cost model | `activations.py` (`ALU_COST`) | has | units/elem table |
 | KV-cache bit-exact parity | `generate(use_cache)` + test | has | `test_kv_cache_matches_full_recompute` |
 
 ## xeno (survey-xeno.md)
@@ -79,12 +79,12 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 | INT8 pre-filter + exact re-rank | matmul kernels | partial | no search layer to plug it into |
 | XPv4Mmap out-of-core index | - | missing | tiny resident table + OS-mapped bulk |
 | Lazy-decode VFS (LD_PRELOAD / uffd / IAT) | - | missing | OS plumbing, only for transparent use |
-| Certified tier pruning | - | missing | lossy fast path with an exact error bound |
-| Freivalds over F_{2^61-1} | - | missing | cheap principled verification of a fast kernel |
-| Exact bucket accumulation (Kulisch, BF16 GEMV) | kernel-forge K8 idea | partial | same primitive as K8; measured 0.04x speed there |
+| Certified tier pruning | `spur_math/certified.py` | has | `bf16_truncate`, `trunc_error_bound`, `certified_argmax`: 0 disagreements, up to 100% certified at k=7 (C9) |
+| Freivalds over F_{2^61-1} | `spur_math/exact.py` (`freivalds_verify`) | has | cheap principled verification of a fast kernel (C7) |
+| Exact bucket accumulation (Kulisch, BF16 GEMV) | `spur_math/exact.py` | has | same primitive as K8; measured 0.04x speed there |
 | Lean 4 proofs of kernel invariants | - | missing | the 5-10 algebraic facts each kernel assumes |
 | CUDA kernels (Top7, dp4a exact, XPv4) | - | n/a | SpearVM is a CPU project |
-| Orthonormal FWHT | - | missing | O(d log d) structured rotation |
+| Orthonormal FWHT | `spur_math/fwht.py` (`fwht_last_axis`) | has | O(d log d) structured rotation, tested (C11) |
 | Micro-arch findings (NT stores, register blocking) | f32 audit | has | same "measure, don't assume" discipline |
 
 ## superspear (survey-superspear.md)
@@ -92,22 +92,24 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 | Technique | SpearVM brick | Status | Note |
 |---|---|---|---|
 | Multi-objective GP search (NSGA-II) | - | missing | SpearVM has no kernel-discovery search; its kernels are hand-written |
-| ALU/SFU cost model in the objective | - | missing | ~20-line cost table, reusable |
+| ALU/SFU cost model in the objective | `activations.py` (`ALU_COST`) | has | cost table exists; not wired to a search objective |
 | Annealed parsimony + dual population + UCB bandits | - | missing | search heuristics |
 | Constant refinement + closed-form snapping | - | missing | snap to pi/e/sqrt2 only if the score strictly improves |
 | Protected division + documented rails semantics | - | missing | SpearVM kernels are total over R by construction |
 | Keijzer linear scaling with shaped-node discipline | - | missing | store the formula whose metric you store |
 | AST-as-truth ledger + `audit-champions` recomputation | `docs/goal/` + tests | partial | this GOAL's ledger and provenance tags follow the same spirit |
-| Precise + fast operating point per kernel | gelu variants (`gelu_erf` vs `gelu_quintic`) | partial | two GELUs exist, no validated fast-slot gate |
+| Precise + fast operating point per kernel | `activations.py` (`fast_slot_admissible`) + `bench_activations.py` | has | champion vs candidates gate measured on CI (C10) |
 | Milestone ladder as certification level | tests + docs | partial | no formal level scale |
 | MISRA-C99 / WASM / Rust / PyTorch exporters | - | missing | SpearVM ships C kernels only |
-| Wall-clock cost validation + resolution floor | `bench_audit.py` A/B | partial | A/B exists, no floor/noise-significance rule |
+| Wall-clock cost validation + resolution floor | `bench_activations.py` | has | call floor 0.29 us (0.004 ns/elem); differences <3 sigma unresolvable |
 | f32 degradation disclosure | f32 audit | has | exactly what `AUDIT-F32-TRAINING.md` does |
 | Cross-backend op tests including rails | kernel parity tests | partial | no rails to probe (total kernels) |
 | Multi-seed reporting | 2-seed A/B in `bench_hybrid.py` | partial | mean over 2 seeds only |
 | Holdout / OOD probe, farm workers, npm package | - | missing | not needed at SpearVM's scale yet |
 
 ## Summary
+
+Status reflects the end of the follow-up round (CI run on `6befcee`).
 
 The four bricks that unlocked the combos are implemented and CI-verified:
 1. a linear-attention operator (MiniMax lightning + speararchitecture S5),
@@ -121,3 +123,8 @@ activation family with centered-interval certificates, the GELU certificate,
 orthonormal FWHT, certified tier pruning (xeno) and the PHOTON full
 hierarchy (chunk encoder, converter, local decoder, 3 losses). All 7
 surveys are complete, superspear included.
+
+Still missing or partial: MoE and DSA sparse attention (need a top-k /
+routing kernel, out of CPU scope), xeno's codecs and search layers (out of
+scope here), Lean proofs, a generic Hall-of-Fame harness, the 8-layer 7:1
+layout, and a trained MLA at scale.

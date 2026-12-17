@@ -49,6 +49,7 @@ loop (train / generate / finetune) built on `spur_math.nn`.
 | `spur_layernorm_f32/f64` | AVX2+FMA | scalar | optional affine; variance from E[x^2]-mean^2 |
 | `spur_adam_f32` | AVX2+FMA | - | same math as `spur_math.nn.Adam`, bias corrections folded into two scalars |
 | `spur_matmul_nt_gelu_f32_train` | AVX2+FMA | - | GEMM+GELU that also stores the pre-activation, so the backward pass never recomputes the GEMM |
+| `spur_linear_attn_f32` | AVX2+FMA | - | O(N) linear-attention scan (`linear_attn_kernel`), hd <= 64, optional normalization |
 
 Parity with numpy (checked in `tests/test_transformer.py`): softmax 2.7e-7
 (f32) / 8.9e-16 (f64), layernorm 5.7e-7 / 1.8e-15, Adam 3e-8 against the
@@ -67,6 +68,22 @@ numpy formula, training GEMM+GELU pre-activation bit-identical to
   (`test_f32_training_generates_and_finetunes`).
 - The fused training GEMM is exactly the GELU that `gelu_backward`
   differentiates (`gelu_f32_scalar` == `spur_k_gelu_erf`).
+- **Variants**: `test_rope_sliding_cache_matches_full_recompute`,
+  `test_gradcheck_f64_mla_trained_bases`,
+  `test_mla_absorbed_decode_matches_latent`,
+  `test_mla_fixed_bases_train_step`, `test_windowed_kv_cache_matches_full_recompute`,
+  and the C scan kernel vs numpy in `tests/test_linear_attn.py`.
+- **PHOTON hierarchy**: `tests/test_photon.py` (f64 gradcheck, single-chunk
+  gradcheck, causality, cache bound + training smoke).
+- **Certificates and certified pruning**: `tests/test_certify.py`,
+  `tests/test_activations.py`, `tests/test_fwht.py`, `tests/test_certified.py`.
+
+## Benches (all wired in the Audit workflow, ubuntu CI)
+
+`bench_kv`, `bench_rope`, `bench_activations`, `bench_certified`,
+`bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`,
+`bench_photon`, `bench_photon_full` - results in
+[`docs/goal/findings.md`](goal/findings.md).
 
 ## Measured run
 

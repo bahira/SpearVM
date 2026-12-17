@@ -17,7 +17,7 @@ Canonical repository: **`https://github.com/bahira/SpearVM`**
 
 </div>
 
-SpearVM is a small numerical runtime in C and Python: vectorized transcendental kernels, tiled matrix multiplication, a fused GELU feed-forward layer, a minimal MLP training loop with Adam, a character-level MiniGPT with KV-cache inference, and a portable x64 JIT. It targets x86-64 with AVX2 + FMA and selects AVX-512 automatically when available.
+SpearVM is a small numerical runtime in C and Python: vectorized transcendental kernels, tiled matrix multiplication, a fused GELU feed-forward layer, a minimal MLP training loop with Adam, a character-level MiniGPT with KV-cache inference (plus RoPE, linear-attention, MLA latent-cache, sliding-window and PHOTON-hierarchy variants), and a portable x64 JIT. It targets x86-64 with AVX2 + FMA and selects AVX-512 automatically when available.
 
 The interesting part is not raw speed. It is that a full training and serving path fits in one small library you can read end to end.
 
@@ -105,7 +105,7 @@ From the technique-synthesis track ([`docs/goal/findings.md`](docs/goal/findings
 | Algebraic activation certificates | gelu rational <= 0.20082; phi rational <= 0.014237; shipped gelu_erf formula <= 3.6425e-4 inside the clamp + 1.93e-6 tail | proved |
 | Bernstein certificate of the erf rational | sup error on [0, 3.5] **proved <= 1.472e-4** (measured 2.337e-5; plain subdivision 7.7e5) | proved |
 
-Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121), 120 steps, 2 seeds unless noted - a 0.1M-parameter char LM, not a scale claim. All rows above are from the CI run on `6befcee` (`ubuntu-latest`).
+Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121), 120 steps, 2 seeds unless noted - a 0.1M-parameter char LM, not a scale claim. Measured rows are from the CI run on `6befcee` (`ubuntu-latest`); the exact rational certificates are platform-independent and asserted by the test suite on CI.
 
 ---
 
@@ -113,7 +113,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 
 | Component | Path | Role |
 |---|---|---|
-| C kernels | [`src/spur_kernels.c`](src/spur_kernels.c) | AVX2/AVX-512 GELU, erf, tanh, sigmoid, softmax, layernorm, f32/f64 tiled GEMM, fused GEMM+GELU, Adam |
+| C kernels | [`src/spur_kernels.c`](src/spur_kernels.c) | AVX2/AVX-512 GELU, erf, tanh, sigmoid, softmax, layernorm, f32/f64 tiled GEMM, fused GEMM+GELU, Adam, fused linear-attention scan |
 | Portable JIT | [`src/spur_posix.c`](src/spur_posix.c), [`spur_math/_jit.py`](spur_math/_jit.py) | x64 encoder/executor, per-kernel slots, thread-safe builds |
 | Python API | [`spur_math/__init__.py`](spur_math/__init__.py) | ctypes bindings and numpy-friendly wrappers |
 | NN + optimizer | [`spur_math/nn.py`](spur_math/nn.py) | `SpearMLP`, `Adam`, `train_step` |
@@ -147,7 +147,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 - [`docs/AUDIT-F32-TRAINING.md`](docs/AUDIT-F32-TRAINING.md): f32 training precision audit.
 - [`docs/USECASES.md`](docs/USECASES.md), [`docs/BENCH_ENCODER_E2E.md`](docs/BENCH_ENCODER_E2E.md): use cases and end-to-end encoder benchmarks.
 - [`docs/CHAMPIONS_SUPERSPEAR.md`](docs/CHAMPIONS_SUPERSPEAR.md): comparison against superspear's audited kernels.
-- [`docs/goal/findings.md`](docs/goal/findings.md): the cross-ecosystem synthesis report (surveys, mapping, ranked combos, measured prototypes).
+- [`docs/goal/findings.md`](docs/goal/findings.md): the cross-ecosystem synthesis report (surveys, mapping, ranked combos, measured prototypes); [`combos.md`](docs/goal/combos.md), [`mapping.md`](docs/goal/mapping.md) and [`PLAN.md`](docs/goal/PLAN.md) are its ledger.
 - [`docs/README-technical-original.md`](docs/README-technical-original.md): the original technical notes.
 
 ---

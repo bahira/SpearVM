@@ -33,6 +33,9 @@ Script : `examples/compare_superspear_champions.py`.
   que les noyaux SpearVM en place, avec une erreur max 5 à 50 fois plus grande, pour un gain de nombre d'opérations.
   Leur intérêt est le coût d'opérations sur des backends scalaires, pas la qualité numérique ; ils ne
   remplacent donc aucun noyau SpearVM. Ils restent documentés ici comme points de fonctionnement « rapide » à part.
+  Depuis, le gate `fast_slot_admissible` (`spur_math/activations.py`) et `examples/bench_activations.py`
+  formalisent ce verdict sur CI : `gelu_erf` reste champion (0.963 ns/elem), `gelu_quintic` est
+  ADMIT mais non résoluble (< 3σ), les rationnels sont rejetés (erreur et vitesse).
 
 ## Impact sur le benchmark encodeur (`docs/BENCH_ENCODER_E2E.md`)
 
