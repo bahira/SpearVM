@@ -17,7 +17,7 @@ Canonical repository: **`https://github.com/bahira/SpearVM`**
 
 </div>
 
-SpearVM is a small numerical runtime in C and Python: vectorized transcendental kernels, tiled matrix multiplication, a fused GELU feed-forward layer, a minimal MLP training loop with Adam, a character-level MiniGPT with KV-cache inference (plus RoPE, linear-attention, MLA latent-cache, sliding-window and PHOTON-hierarchy variants), and a portable x64 JIT. It targets x86-64 with AVX2 + FMA and selects AVX-512 automatically when available.
+SpearVM is a small numerical runtime in C and Python: vectorized transcendental kernels, tiled matrix multiplication, a fused GELU feed-forward layer, a minimal MLP training loop with Adam, a fused C attention kernel (causal, GQA/MQA, sliding window, KV cache), a top-k heap kernel, a character/token MiniGPT with cached decoding (plus RoPE, linear-attention, MLA latent-cache, sliding-window and PHOTON-hierarchy variants, batched generation and top-k/top-p sampling), a byte-level BPE tokenizer, a training recipe (warmup + cosine LR, gradient clipping, accumulation), a CRC32-protected mmap checkpoint container with zero-copy views, and a portable x64 JIT. It targets x86-64 with AVX2 + FMA and selects AVX-512 automatically when available.
 
 The interesting part is not raw speed. It is that a full training and serving path fits in one small library you can read end to end.
 
@@ -59,7 +59,12 @@ text = m.generate("SpearVM ", n_tokens=120, temperature=0.8)
 # variants: MiniGPT(..., attn="llllllls") for a 7:1 hybrid stack,
 # attn="linear", window=32 for bounded local attention, pos="rope" for a
 # sliding cache beyond ctx, kv_rank=8 for the MLA latent cache (add
-# train_bases=True to learn the bases) - see docs/MINI-GPT.md.
+# train_bases=True to learn the bases), n_kv_heads=2 for GQA/MQA - see
+# docs/MINI-GPT.md.
+# sampling: m.generate(text, n_tokens=64, top_k=50, top_p=0.9)
+# batches: m.generate_batch(["a", "b"], n_tokens=32) == one generate per seed
+# mmap checkpoints: m.save_mmap("lm.spck"); MiniGPT.load_mmap("lm.spck")
+# tokens and training: spur_math.tokenizer.ByteBPE, spur_math.train.lr_at
 ```
 
 ### 4. Build and test from source
@@ -104,8 +109,18 @@ From the technique-synthesis track ([`docs/goal/findings.md`](docs/goal/findings
 | Activation fast-slot (ns/elem) | gelu_erf 0.963 (champion, Linf 2.05e-5); gelu_quintic 0.656 ADMIT unresolvable (<3 sigma); rationals reject (9.21/8.17, Linf 5.10e-2/7.53e-2); call floor 0.004 | measured |
 | Algebraic activation certificates | gelu rational <= 0.20082; phi rational <= 0.014237; shipped gelu_erf formula <= 3.6425e-4 inside the clamp + 1.93e-6 tail | proved |
 | Bernstein certificate of the erf rational | sup error on [0, 3.5] **proved <= 1.472e-4** (measured 2.337e-5; plain subdivision 7.7e5) | proved |
+| Fused C attention kernel | max diff 6.6e-7 vs numpy (f32, causal + GQA); B=4 T=128 H=4 dh=32: 6.59x (0.8 vs 5.6 ms); cached decode T_all=256: 12.94x (0.02 vs 0.26 ms) | wins |
+| GQA / MQA (`n_kv_heads`) | hkv=4/2/1: params 53856/49760/47712, KV cache 131/65.5/32.8 kB at ctx 256; gradchecked f64, cache matches recompute | memory win |
+| int8 KV cache + certified argmax (xeno bound) | 36 B/value vs 128 at dh=32 (3.56x smaller); score bound >= measured error (max 0.0289); 75.0% argmax certified, 0 disagreements | bound proved; 25% fall back |
+| Top-k C heap kernel | O(n log k), deterministic ties by smaller index, NaN skipped; matches stable argsort; drives `top_k` sampling | measured |
+| Batched generation + top-k/top-p sampling | `generate_batch` equals per-sequence `generate` exactly (equal and mixed lengths, cached and uncached, RoPE + window); `top_k=1` == greedy; `top_p` tiny == greedy; `top_p=1` == plain | exact |
+| Byte-level BPE tokenizer | 512 tokens on 30.3 kB docs: 1.85 B/token, train 1.5 s, encode 17.7 kB/s; exact roundtrip incl. invalid UTF-8; MiniGPT trains on its ids | works; slow encode |
+| Training recipe | linear warmup + cosine `lr_at`, global-norm `clip_grads`, `train_step_accum`: accumulation equals one big batch (loss and params within 1e-5) | tested |
+| mmap checkpoint container (xeno shape) | 64-byte header + JSON index + CRC32 on header and payload; zero-copy `np.memmap` views; corruption/truncation raises; MiniGPT `save_mmap`/`load_mmap` bit-identical logits | verified |
+| Scale-up (~1M params, ctx 256) | 986,745 params (d=128, 4 heads, hidden 640, 4 layers): 12x2x256 train 1.0 s (6262 tok/s), loss 5.4304 -> 3.6629; cached decode 903 tok/s; perf registry JSON uploaded as CI artifact | 12 steps, smoke speed |
+| Packaging | sdist + wheel built; clean-venv wheel install imports and runs C kernels on Linux (compiles the bundled `spur_math/src/spur_kernels.c` with gcc) | `package` CI job |
 
-Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121), 120 steps, 2 seeds unless noted - a 0.1M-parameter char LM, not a scale claim. Measured rows are from the CI run on `6befcee` (`ubuntu-latest`); the exact rational certificates are platform-independent and asserted by the test suite on CI.
+Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121), 120 steps, 2 seeds unless noted - a 0.1M-parameter char LM, not a scale claim. Measured rows are from the CI runs on `6befcee` (follow-up round) and `691f4f7` (infra round), both `ubuntu-latest`; the exact rational certificates are platform-independent and asserted by the test suite on CI.
 
 ---
 
@@ -113,12 +128,16 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 
 | Component | Path | Role |
 |---|---|---|
-| C kernels | [`src/spur_kernels.c`](src/spur_kernels.c) | AVX2/AVX-512 GELU, erf, tanh, sigmoid, softmax, layernorm, f32/f64 tiled GEMM, fused GEMM+GELU, Adam, fused linear-attention scan |
+| C kernels | [`src/spur_kernels.c`](src/spur_kernels.c) | AVX2/AVX-512 GELU, erf, tanh, sigmoid, softmax, layernorm, f32/f64 tiled GEMM, fused GEMM+GELU, Adam, fused linear-attention scan, fused causal/GQA attention, top-k heap |
 | Portable JIT | [`src/spur_posix.c`](src/spur_posix.c), [`spur_math/_jit.py`](spur_math/_jit.py) | x64 encoder/executor, per-kernel slots, thread-safe builds |
 | Python API | [`spur_math/__init__.py`](spur_math/__init__.py) | ctypes bindings and numpy-friendly wrappers |
 | NN + optimizer | [`spur_math/nn.py`](spur_math/nn.py) | `SpearMLP`, `Adam`, `train_step` |
 | Graph runtime | [`spur_math/graph.py`](spur_math/graph.py) | small op graph with a fusion pass (`matmul_nt` + `gelu`) |
-| MiniGPT | [`spur_math/transformer.py`](spur_math/transformer.py) | char LM: n-layer stack, per-layer softmax/linear attention, KV cache, MLA latent cache + trained bases + absorbed decode, bounded window, RoPE, save/load |
+| MiniGPT | [`spur_math/transformer.py`](spur_math/transformer.py) | token LM: n-layer stack, per-layer softmax/linear attention, fused f32 attention kernel, GQA/MQA (`n_kv_heads`), KV cache, MLA latent cache + trained bases + absorbed decode, bounded window, RoPE, top-k/top-p sampling, batched generation, `npz` + mmap checkpoints |
+| Tokenizer | [`spur_math/tokenizer.py`](spur_math/tokenizer.py) | byte-level BPE: greedy train, encode, decode, JSON save/load |
+| Training recipe | [`spur_math/train.py`](spur_math/train.py) | warmup + cosine LR, global-norm gradient clipping, gradient accumulation |
+| int8 KV bound | [`spur_math/kv8.py`](spur_math/kv8.py) | int8 key/value quantization, exact score bound, certified argmax, output bound |
+| Checkpoints | [`spur_math/checkpoint.py`](spur_math/checkpoint.py) | mmap container: 64-byte header, JSON index, CRC32, zero-copy views |
 | Linear attention | [`spur_math/linear_attn.py`](spur_math/linear_attn.py) | O(N) prefix-scan operator with exact backward (numpy) + fused C scan kernel |
 | Speculative decoding | [`spur_math/spec_decode.py`](spur_math/spec_decode.py) | greedy draft/verify, cached greedy baseline, exact output |
 | Exact numerics | [`spur_math/exact.py`](spur_math/exact.py) | exponent-bucket exact sums/dots, Freivalds check, exact matmul audit |
@@ -127,7 +146,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 | Certified pruning | [`spur_math/certified.py`](spur_math/certified.py) | BF16 truncation with error bounds, certified argmax |
 | FWHT | [`spur_math/fwht.py`](spur_math/fwht.py) | orthonormal fast Walsh-Hadamard transform |
 | PHOTON | [`spur_math/photon.py`](spur_math/photon.py) | full two-level hierarchy: chunk encoder, converter, local decoder, 3 losses |
-| Examples | [`examples/`](examples/) | training, serving, benches (`bench_kv`, `bench_rope`, `bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`, `bench_photon`, `bench_photon_full`, `bench_activations`, `bench_certified`) |
+| Examples | [`examples/`](examples/) | training, serving, benches (`bench_kv`, `bench_rope`, `bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`, `bench_photon`, `bench_photon_full`, `bench_activations`, `bench_certified`, `bench_attn`, `bench_tokenizer`, `bench_scale`) |
 
 ---
 
@@ -135,8 +154,10 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 
 - CPU only. There is no universal performance advantage, and the benchmark table above shows where SpearVM loses.
 - The fused GELU approximation has a documented maximum error around 2e-5 (the erf rational is certified `<= 1.472e-4` on [0, 3.5]; the full shipped GELU formula is certified `<= 3.6425e-4` inside the clamp plus a `1.93e-6` tail).
-- Published Linux packaging needs a new release.
-- The transformer prototypes are measured on a 0.1M-parameter char LM at short context - the qualitative findings (linear-attention quality wall, spec-decode overhead) reproduce published results, but the absolute numbers do not transfer to scale.
+- Published Linux packaging needs a new release (PyPI 0.5.3 predates the bundled C source; the repo wheel now builds and runs in a clean-venv CI job).
+- The transformer prototypes are measured on a 0.1M-parameter char LM at short context - the qualitative findings (linear-attention quality wall, spec-decode overhead) reproduce published results, but the absolute numbers do not transfer to scale. The 1M-parameter bench is 12 training steps: a plumbing and speed smoke, not a quality claim.
+- The int8 KV cache (`kv8`) is a numpy reference with a proved score bound (75% certified argmax on random Gaussian data at dh=32, zero disagreements); it is not wired into MiniGPT inference and is not faster than fp32 - it is the memory path with an exactness certificate, the remaining rows must fall back to fp32.
+- The BPE tokenizer is pure Python: encode is O(n^2) worst case, ~17.7 kB/s at 512 merges on CI - enough to tokenize small corpora, not a fast production tokenizer.
 - No bf16/fp16 kernels: there is no avx512_bf16 hardware here to verify them against, and every number in this repo is measured.
 
 ---

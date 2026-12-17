@@ -205,6 +205,39 @@ their own certificates (see below).
   self-inverse, preserves L2 norm and inner products, zero-pads to a power
   of two, dtype preserved (tests).
 
+## Infra round (10 must-have items, CI run 50137670719 on `691f4f7`)
+
+- **Fused C attention kernel (C1/C5 upgrade)** - `spur_attn_f32` bound as
+  `attn_kernel`: causal QK^T + softmax + PV in one call (dh <= 64, GQA,
+  `t_past`/`start`/`window`, optional probs, OpenMP). CI: 6.59x forward vs
+  numpy (0.8 vs 5.6 ms, B=4 T=128 H=4 dh=32), 12.94x cached single-token
+  decode (T_all=256, 0.02 vs 0.26 ms), max diff 6.6e-7; MiniGPT f32 vs f64
+  logits max diff 7.1e-7.
+- **GQA / MQA (E: DeepSeek-style kv sharing)** - `MiniGPT(n_kv_heads=h)`,
+  gradchecked f64, cache exact; hkv=4/2/1 params 53856/49760/47712, KV cache
+  at ctx 256 131/65.5/32.8 kB.
+- **int8 KV cache + certified argmax (xeno `ub_t`)** - `spur_math/kv8.py`:
+  3.56x smaller cache (36 vs 128 B/value at dh=32), score bound >= measured
+  error, 75.0% argmax certified with 0 disagreements; numpy reference, not
+  wired into the model loop.
+- **Top-k heap kernel** - `spur_topk_f32`: O(n log k), deterministic ties by
+  smaller index, NaN skipped; feeds `top_k` sampling.
+- **Batched generation + top-k/top-p sampling** - `generate_batch` equals one
+  `generate` per seed exactly; `top_k=1` / tiny `top_p` == greedy.
+- **Byte-level BPE tokenizer** - 512 tokens on 30.3 kB docs = 1.85 B/token,
+  train 1.5 s, encode 17.7 kB/s; exact roundtrip, deterministic, JSON
+  save/load; MiniGPT trains on its ids.
+- **Training recipe** - warmup + cosine `lr_at`, global-norm `clip_grads`,
+  `train_step_accum` (equals one big batch within 1e-5).
+- **mmap checkpoint container (xeno container shape)** - 64-byte header +
+  JSON index + CRC32, zero-copy `np.memmap` views, corruption raises;
+  MiniGPT `save_mmap`/`load_mmap` bit-identical.
+- **Packaging** - `package` CI job builds sdist + wheel, installs the wheel
+  in a clean venv outside the checkout, imports and runs the C kernels.
+- **Scale bench + perf registry** - 986,745-param MiniGPT, ctx 256: 12x2x256
+  train 1.0 s (6262 tok/s), cached decode 903 tok/s; JSON uploaded as CI
+  artifact (`perf-registry`).
+
 ## Top picks for this run
 
 All eight combos are DONE or explicitly scoped: C1-C4, C6-C8 measured, C5
@@ -212,6 +245,9 @@ at the decoder primitive. The follow-up round closed every named upgrade:
 RoPE (sliding cache), trained MLA + absorbed decode, fused C kernel,
 4-layer hybrid curve, 360-step spec-decode retry, the full PHOTON hierarchy
 (one coarse level), plus certified BF16 tier pruning, the activation
-fast-slot family with certificates and orthonormal FWHT. The remaining
-upgrades are longer training budgets (8-layer 7:1, MLA at scale) and a
-nested multi-level PHOTON.
+fast-slot family with certificates and orthonormal FWHT. The infra round
+then added the 10 must-have items above (fused attention kernel, GQA, int8
+KV bound, top-k, batch/sampling, BPE, training recipe, mmap checkpoints,
+packaging, scale bench + registry). The remaining upgrades are longer
+training budgets (8-layer 7:1, MLA at scale), a nested multi-level PHOTON,
+and MoE / DSA sparse attention on top of the new top-k kernel.

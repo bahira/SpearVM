@@ -109,7 +109,8 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 
 ## Summary
 
-Status reflects the end of the follow-up round (CI run on `6befcee`).
+Status reflects the end of the infra round (CI run 50137670719 on
+`691f4f7`).
 
 The four bricks that unlocked the combos are implemented and CI-verified:
 1. a linear-attention operator (MiniMax lightning + speararchitecture S5),
@@ -124,7 +125,15 @@ orthonormal FWHT, certified tier pruning (xeno) and the PHOTON full
 hierarchy (chunk encoder, converter, local decoder, 3 losses). All 7
 surveys are complete, superspear included.
 
-Still missing or partial: MoE and DSA sparse attention (need a top-k /
-routing kernel, out of CPU scope), xeno's codecs and search layers (out of
+The infra round closed the practical gaps: fused causal/GQA attention C
+kernel, GQA/MQA (`n_kv_heads`), int8 KV cache with the xeno exact score
+bound and certified argmax, top-k heap kernel (the missing brick for MoE /
+DSA), batched generation with top-k/top-p sampling, byte-level BPE
+tokenizer, training recipe (warmup/cosine, clipping, accumulation), CRC32
+mmap checkpoint container, wheel packaging verified in a clean venv, and a
+~1M-parameter scale bench with a JSON perf registry artifact.
+
+Still missing or partial: MoE and DSA sparse attention (the top-k kernel
+now exists, the layers do not), xeno's codecs and search layers (out of
 scope here), Lean proofs, a generic Hall-of-Fame harness, the 8-layer 7:1
-layout, and a trained MLA at scale.
+layout, a trained MLA at scale, and int8 KV wired into the model loop.

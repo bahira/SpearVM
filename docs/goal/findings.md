@@ -16,7 +16,13 @@ rational. The follow-up round added RoPE (sliding-window cache), trained
 MLA bases + absorbed decode, a fused linear-attention C kernel, the
 algebraic activation family with certificates, the GELU certificate,
 orthonormal FWHT, certified BF16 tier pruning and the full PHOTON hierarchy
-(one coarse level).
+(one coarse level). A third round (infra) added the 10 must-have items: a
+fused C attention kernel, GQA/MQA, an int8 KV cache with an exact score
+bound and certified argmax, a top-k heap kernel, batched generation with
+top-k/top-p sampling, a byte-level BPE tokenizer, a training recipe
+(warmup/cosine, clipping, accumulation), a CRC32 mmap checkpoint container,
+wheel packaging verified in a clean venv, and a ~1M-parameter scale bench
+with a JSON perf registry.
 
 | Deliverable | Status | What was verified | Residual risk |
 |---|---|---|---|
@@ -51,6 +57,24 @@ All numbers below are from the ubuntu CI run 50086711276 on commit `6befcee`.
 | Certified tier pruning (xeno) | 0 disagreements (10 classes x 64 dims x 2000 samples); certified fraction at k=0..7: 0 / 0 / 1.0 / 18.8 / 49.5 / 76.6 / 92.2 / 100.0% | synthetic Gaussian weights; real model weights may certify less |
 | Activation fast-slot + algebraic certificates | call floor 0.29 us (0.004 ns/elem); `gelu_erf` champion 0.963 ns/elem (Linf 2.05e-5, ALU 27); `gelu_quintic` 0.656 ns/elem, Linf 1.74e-2, ADMIT unresolvable (<3 sigma); rational gelu/silu reject (9.21 / 8.17 ns/elem, Linf 5.10e-2 / 7.53e-2); certificates: gelu rational <= 0.20082, phi rational <= 0.014237, shipped gelu_erf formula <= 3.6425e-4 inside the clamp + 1.93e-6 tail | rational activations are numpy, not C; the gate is a measured heuristic (medians, <3 sigma unresolvable) |
 | Orthonormal FWHT | self-inverse, preserves L2 norm and inner products, zero-pads to a power of two, dtype preserved | not wired into a model yet |
+
+## Infra round: the 10 must-have items (CI run on `691f4f7`)
+
+All numbers from the ubuntu CI run on `691f4f7` (`suite`, `bench-ab`,
+`package` jobs). Asserts run in `tests/` (7 new test files).
+
+| Item | What was verified | Residual risk |
+|---|---|---|
+| 1. Fused C attention kernel | `spur_attn_f32` (causal, `t_past`, `start`, window, GQA, optional probs, OpenMP over B*H): max diff 6.6e-7 vs numpy; forward B=4 T=128 H=4 dh=32 0.8 vs 5.6 ms (6.59x); cached single-token decode T_all=256 0.02 vs 0.26 ms (12.94x); MiniGPT f32 kernel vs f64 numpy logits max diff 7.1e-7 | dh <= 64; f64 stays numpy; probs buffer allocated only when `want_probs=True` |
+| 2. GQA/MQA | `MiniGPT(n_kv_heads=h)`; hkv=4/2/1: params 53856/49760/47712, KV cache at ctx 256 131072/65536/32768 B (2x/4x smaller); f64 gradcheck per config, cache == recompute, npz + mmap roundtrip; rejects `heads % hkv != 0` and GQA + `kv_rank` | softmax-only; no quality-vs-hkv curve measured at scale |
+| 3. int8 KV + certified argmax (xeno `ub_t`) | `spur_math/kv8.py`: 36 B/value vs 128 at dh=32 (3.56x smaller); score bound >= measured error (max 0.0289); certified argmax 75.0% of rows, 0 disagreements; output bound >= error | numpy reference, not wired into MiniGPT inference, no speed claim; 25% of rows not certified (fall back to fp32) |
+| 4. Top-k heap kernel | `spur_topk_f32`: O(n log k) k-heap, deterministic ties by smaller index (matches stable argsort), NaN skipped, pads missing slots with (-inf, -1); drives `top_k` sampling | scalar C, no SIMD; k clamped to [0, n] |
+| 5. Batched generation + top-k/top-p | `generate_batch` equals one `generate` per seed exactly (equal lengths batched, mixed lengths individually, cached/uncached, RoPE+window); `top_k=1` == greedy argmax verified by hand replay; `top_p` tiny == greedy, `top_p=1` == plain | top_p top-k exist only for sampling; no beam search |
+| 6. Byte-level BPE | 512 tokens on 30.3 kB docs -> 16358 ids, 1.85 B/token; train 1.5 s; encode 17.7 kB/s (113.1 ms for 2 kB); exact roundtrip incl. invalid UTF-8; deterministic; JSON save/load; MiniGPT trains on its ids | pure Python O(n^2) worst case (`shortcut:` comment); slow for big corpora |
+| 7. Training recipe | `lr_at` (linear warmup + cosine, min_ratio), `grad_norm`/`clip_grads` (global norm, in place), `train_step_accum`: accumulation=1/2/4 gives the same loss and params within 1e-5 | no LR-schedule A/B quality run at scale |
+| 8. mmap checkpoint container | 64-byte header magic `SPURCKPT` + header CRC32 + JSON index + payload CRC32; zero-copy `np.memmap` views; bad header/CRC/truncation raises ValueError; `check=False` fast path; MiniGPT `save_mmap`/`load_mmap` bit-identical logits, still trainable | single-file container, no compression; header little-endian, array dtypes stored in their own byte order (no conversion) |
+| 9. Packaging | `package` job: `python -m build --sdist --wheel`, wheel installed in a fresh venv, imported from `/tmp` (not the checkout), compiled `spur_math/src/spur_kernels.c` with gcc, ran gelu/attn_kernel/topk/MiniGPT | Windows wheel still ships the local MinGW DLL; PyPI publish is a separate manual step |
+| 10. Scale-up + perf registry | `bench_scale.py`: 986,745 params (d=128, 4 heads, hidden 640, 4 layers), ctx 256: 12x2x256 train 1.0 s (6262 tok/s), loss 5.4304 -> 3.6629; cached decode 32 tokens 35.4 ms (903 tok/s); JSON line uploaded as `perf-registry` artifact | 12 steps on a char LM: plumbing/speed smoke, not a quality claim |
 
 ## The honest lessons
 
@@ -91,6 +115,16 @@ All numbers below are from the ubuntu CI run 50086711276 on commit `6befcee`.
    speed. Certified BF16 tier pruning certified up to 100% of samples at
    k=7 with zero disagreements - a proof-backed pruning rule, not a
    threshold guess.
+6. **Infrastructure is where the wins are cheap.** The fused C attention
+   kernel removes the per-head Python overhead: 6.59x forward vs numpy and
+   12.94x on cached decode (single token, T_all=256), at 6.6e-7 max diff.
+   GQA shrinks the KV cache 2x/4x with exact shadows of the softmax path.
+   The xeno bound idea transfers as-is: an int8 KV cache 3.56x smaller
+   whose score error is provably under the bound, certifying 75% of argmax
+   rows with zero disagreements - and honestly leaving 25% to an fp32
+   fallback. The negatives are kept too: int8 KV is numpy-only with no
+   speed claim, BPE encode is pure Python (~17.7 kB/s), and the 1M-param
+   bench is 12 steps - a speed smoke, not a quality claim.
 
 ## What was NOT done (and why)
 
@@ -109,11 +143,15 @@ All numbers below are from the ubuntu CI run 50086711276 on commit `6befcee`.
   the fast-slot gate (worse error, slower) - not worth a C port.
 - FWHT in a model: the orthonormal transform is tested but not wired into
   any layer.
-- MoE and DSA sparse attention: out of scope (need a top-k kernel).
+- MoE and DSA sparse attention: still out of scope - the top-k heap kernel
+  they need now exists (`spur_topk_f32`), but neither is implemented.
+- int8 KV inside the model loop: the bound and certified argmax are a
+  reference implementation in `spur_math/kv8.py`; wiring it into MiniGPT
+  inference (with fp32 fallback on uncertified rows) is the next step.
 
 ## Reproduce
 
-    python -m pytest tests/test_transformer.py tests/test_linear_attn.py tests/test_spec_decode.py tests/test_exact.py tests/test_certify.py tests/test_activations.py tests/test_fwht.py tests/test_certified.py tests/test_photon.py -q
+    python -m pytest tests/test_transformer.py tests/test_linear_attn.py tests/test_spec_decode.py tests/test_exact.py tests/test_certify.py tests/test_activations.py tests/test_fwht.py tests/test_certified.py tests/test_photon.py tests/test_attn_kernel.py tests/test_gqa.py tests/test_kv8.py tests/test_tokenizer.py tests/test_train.py tests/test_checkpoint.py tests/test_generate_batch.py -q
     python examples/bench_kv.py
     python examples/bench_rope.py
     python examples/bench_activations.py
@@ -124,7 +162,11 @@ All numbers below are from the ubuntu CI run 50086711276 on commit `6befcee`.
     python examples/bench_mla.py
     python examples/bench_photon.py
     python examples/bench_photon_full.py
+    python examples/bench_attn.py
+    python examples/bench_tokenizer.py
+    python examples/bench_scale.py perf_registry.json
 
 Branches: `audit/kv-cache`, `audit/combo-linear-attn`, `audit/combo-specdecode`,
 `audit/combo-exact-attn` (each stacked on the previous one; CI green on each).
-The follow-up round is on `audit/combo-exact-attn` at `6befcee`.
+The follow-up round is on `audit/combo-exact-attn` at `6befcee`; the infra
+round (10 items) is on the same branch at `691f4f7`.

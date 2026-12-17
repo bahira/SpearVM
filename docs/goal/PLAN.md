@@ -74,3 +74,23 @@ combinations - measured, not asserted.
     gelu_quintic ADMIT unresolvable (<3 sigma), rationals reject; gelu_erf
     formula certified <= 3.6425e-4 + 1.93e-6 tail.
   - Orthonormal FWHT: self-inverse, norm/inner-product preserving (tests).
+- M4 infra round (CI run 50137670719 on `691f4f7`, all 3 jobs green:
+  `suite` 331 passed / 8 skipped, `bench-ab`, `package`): the 10 must-have
+  items.
+  - Fused C attention kernel `spur_attn_f32`: 6.59x forward vs numpy,
+    12.94x cached single-token decode, max diff 6.6e-7.
+  - GQA/MQA `n_kv_heads`: KV cache 2x/4x smaller (131/65.5/32.8 kB at
+    ctx 256), f64 gradchecked.
+  - int8 KV + exact score bound + certified argmax (`spur_math/kv8.py`):
+    3.56x smaller, 75% certified, 0 disagreements.
+  - Top-k heap kernel `spur_topk_f32` (O(n log k), stable ties).
+  - Batched generation + top-k/top-p sampling (batch == per-seed generate).
+  - Byte-level BPE (`spur_math/tokenizer.py`): 1.85 B/token at 512 tokens,
+    17.7 kB/s encode, exact roundtrip.
+  - Training recipe (`spur_math/train.py`): warmup+cosine, clip, accum ==
+    big batch.
+  - mmap CRC32 checkpoint container (`spur_math/checkpoint.py`) +
+    `save_mmap`/`load_mmap`.
+  - Packaging verified in a clean-venv CI job (`package`).
+  - ~1M-param scale bench (986,745 params, ctx 256) + JSON perf registry
+    artifact: 12x2x256 train 1.0 s (6262 tok/s), decode 903 tok/s.
