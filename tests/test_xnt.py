@@ -105,6 +105,24 @@ def test_xnt_bf16_entry_decoder_hook(tmp_path):
         load_xnt(p)                 # no decoder and no xeno_py on the path
 
 
+def test_xnt_bf16_write_with_encoder(tmp_path):
+    """uint16 arrays become bf16 entries when an encoder is given, and the
+    matching decoder reads them back."""
+    bits = (np.arange(64, dtype=np.uint16) * 97)
+    p = tmp_path / "w.xnt"
+    save_xnt(p, {"w": bits, "f": np.arange(3, dtype=np.float32)},
+             bf16_encoder=lambda b: (b.tobytes(), b""))
+    arrays, _ = load_xnt(p, bf16_decoder=lambda pl, off, n: np.frombuffer(pl, np.uint16)[:n])
+    np.testing.assert_array_equal(arrays["w"], bits)
+    np.testing.assert_array_equal(arrays["f"], np.arange(3, dtype=np.float32))
+    import json
+    import struct
+    raw = p.read_bytes()
+    (hlen,) = struct.unpack("<I", raw[4:8])
+    methods = [e["method"] for e in json.loads(raw[8:8 + hlen])["entries"]]
+    assert methods == ["bf16", "raw"]
+
+
 @pytest.mark.skipif(not os.path.isdir(XENO), reason="xeno repo not present")
 def test_xnt_bf16_roundtrip_with_xeno_codec(tmp_path):
     """Local only (CI has no xeno_py): the real v7 codec through our container."""
@@ -135,6 +153,15 @@ def test_xnt_bf16_roundtrip_with_xeno_codec(tmp_path):
     p.write_bytes(b"XNT1" + struct.pack("<I", len(hdr)) + hdr + payload + off)
     arrays, _ = load_xnt(p)          # the default xeno_py decoder
     np.testing.assert_array_equal(arrays["w"], w)
+    # and the write side with the real encoder
+    sys.path.insert(0, XENO)
+    try:
+        p2 = tmp_path / "w2.xnt"
+        save_xnt(p2, {"w": w})
+        arrays2, _ = load_xnt(p2)
+    finally:
+        sys.path.remove(XENO)
+    np.testing.assert_array_equal(arrays2["w"], w)
 
 
 @pytest.mark.skipif(not os.path.isdir(XENO), reason="xeno repo not present")

@@ -77,10 +77,10 @@ All numbers from the ubuntu CI run on `691f4f7` (`suite`, `bench-ab`,
 | 9. Packaging | `package` job: `python -m build --sdist --wheel`, wheel installed in a fresh venv, imported from `/tmp` (not the checkout), compiled `spur_math/src/spur_kernels.c` with gcc, ran gelu/attn_kernel/topk/MiniGPT | Windows wheel still ships the local MinGW DLL; PyPI publish is a separate manual step |
 | 10. Scale-up + perf registry | `bench_scale.py`: 986,745 params (d=128, 4 heads, hidden 640, 4 layers), ctx 256: 12x2x256 train 1.0 s (6262 tok/s), loss 5.4304 -> 3.6629; cached decode 32 tokens 35.4 ms (903 tok/s); JSON line uploaded as `perf-registry` artifact | 12 steps on a char LM: plumbing/speed smoke, not a quality claim |
 
-## Infra round 2: the xeno-family top picks (CI run 50159726342 on `b224905`)
+## Infra round 2: the xeno-family top picks (CI runs 50159726342 on `b224905` and 50166317243 on `77108c6`)
 
-From `survey-xeno-family.md`. The suite is green (381 passed, 2 skipped) and the
-numbers below are either copied from that run's log or asserted by a test that
+From `survey-xeno-family.md`. Both runs are green (381 passed / 2 skipped, then 379 passed / 10 skipped - the extra skips are the xeno-repo-only tests). The
+numbers below are either copied from a run's log or asserted by a test that
 runs in it; figures that are only asserted are written as what the test proves.
 
 | Item | What was verified | Residual risk |
@@ -94,6 +94,9 @@ runs in it; figures that are only asserted are written as what the test proves.
 | GGUF reader (`spur_math/gguf.py`) | hand-built v3 file roundtrip (metadata scalars/arrays/strings, F32/F16/BF16 tensors, memmap views, non-default alignment); bad magic/version, quantized type by name, truncation all raise | a hand-built file only verifies our reading of the spec |
 | GGUF sidecar (`spur_math/gguf_sidecar.py`) | CI: `GGUF 147584 B -> sidecar 126054 B (ratio 0.854)`, one bf16 tensor compressed, `rebuild sha256 ok: True`, pack/unpack 3.7 ms; quantized tensors and a no-tensor file roundtrip raw; a corrupted sidecar byte is rejected by the CRC | BF16 entries only; no real llama.cpp model on the runner |
 | Content-addressed JIT cache (`spur_math/_jit.py`) | the digest tracks source and header bytes (unit test on a temp tree); the cached build is reused; the shipped wheel library is the fallback without a compiler | SPUR_CACHE_DIR shares one directory between concurrent builds (atomic rename) |
+| BF16 dtype (`spur_f32_to_bf16`, `spur_bf16_to_f32`, `spur_gemv_bf16a_f32w_backward`) | widening exact on all 65536 patterns; RNE narrowing equals xeno_py's `(u + 0x7FFF + ((u >> 16) & 1)) >> 16`, ties to even; backward matches the analytic gradient and finite differences; a bf16-storage MLP (activations and weight copies bf16, master weights f32) halves its loss in 60 steps; GEMV speed 0.53x / 0.96x / 0.95x / 0.12x vs numpy BLAS for 1024x1024 / 4096x1024 / 1024x4096 / 8x65536 (slower, weight-bandwidth bound at 20-68 GB/s) | bf16 is storage, not a compute dtype: no bf16 backward through a whole model |
+| `.xnt` bf16 entries | read and write through xeno_py's v7 codec when installed (roundtrip verified locally on the user's machine), injected codec tested on CI, refused by name without either | the codec itself is xeno's C library, not ported |
+| Real model end to end (`model-e2e` job) | Qwen2.5-0.5B-Instruct q4_k_m (491,400,032 B) downloaded on CI: sidecar 491,441,600 B (ratio 1.0001 - nothing to compress in a quantized model), rebuild sha256 exact; llama.cpp b13368 runs the rebuilt file with identical generated text; 28.61 vs 29.13 tok/s (32 tokens, 1 thread) | one model, one prompt, 32 tokens: throughput is indicative, not a benchmark of llama.cpp |
 
 ## The honest lessons
 

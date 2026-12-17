@@ -39,19 +39,54 @@ def _digest(a):
     return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()
 
 
-def save_xnt(path, arrays, shard=""):
-    """Write ``arrays`` (name -> ndarray) as one XNT1 shard, all entries raw."""
+def _default_bf16_encoder():
+    """xeno_py's v7 codec for writing bf16 entries, or None."""
+    try:
+        try:
+            from xeno_py.xeno_py import v7      # repo layout: xeno_py/xeno_py/
+        except ImportError:
+            from xeno_py import v7             # installed wheel
+    except ImportError:
+        return None
+
+    def enc(bits):
+        payload, off = v7.compress_bf16(np.ascontiguousarray(bits, np.uint16))
+        return (bytes(payload),
+                off.tobytes() if hasattr(off, "tobytes") else bytes(off))
+    return enc
+
+
+def save_xnt(path, arrays, shard="", bf16_encoder=None):
+    """Write ``arrays`` (name -> ndarray) as one XNT1 shard.
+
+    uint16 arrays are treated as bf16 bit patterns and stored as ``bf16``
+    entries when an encoder is available (``bf16_encoder(bits) -> (payload,
+    offsets)`` or xeno_py's v7 codec when installed); otherwise - and for
+    every other dtype - they are stored raw. Returns the path."""
+    enc = bf16_encoder or _default_bf16_encoder()
     entries, body = [], bytearray()
     for name, a in arrays.items():
         a = np.ascontiguousarray(a)
+        off = len(body)
+        if a.dtype == np.uint16 and enc is not None:
+            payload, offsets = enc(a.ravel())
+            body.extend(payload)
+            body.extend(offsets)
+            entries.append({"name": name, "dtype": "bfloat16",
+                            "shape": list(a.shape), "raw_len": int(a.nbytes),
+                            "sha256": _digest(a), "method": "bf16",
+                            "n": int(a.size), "payload_len": len(payload),
+                            "off_len": len(offsets), "offset": off,
+                            "stored_len": len(payload) + len(offsets)})
+            continue
         dt = _DTYPES.get(a.dtype.name)
         if dt is None:
             raise ValueError(f"{name}: dtype {a.dtype} is not in the .xnt table")
-        off, n = len(body), int(a.nbytes)
         body.extend(a.tobytes())
         entries.append({"name": name, "dtype": dt, "shape": list(a.shape),
-                        "raw_len": n, "sha256": _digest(a), "method": "raw",
-                        "data_len": n, "offset": off, "stored_len": n})
+                        "raw_len": int(a.nbytes), "sha256": _digest(a),
+                        "method": "raw", "data_len": int(a.nbytes),
+                        "offset": off, "stored_len": int(a.nbytes)})
     header = json.dumps({"shard": shard, "entries": entries}).encode()
     with open(path, "wb") as f:
         f.write(MAGIC + struct.pack("<I", len(header)) + header)
