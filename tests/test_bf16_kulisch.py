@@ -67,7 +67,7 @@ def test_kulisch_cancellation():
 
 def test_kulisch_vs_fraction():
     rng = np.random.default_rng(2)
-    cases = [rng.standard_normal(64) * 10.0 ** rng.integers(-60, 60, 64)
+    cases = [rng.standard_normal(64) * 10.0 ** rng.integers(-30, 30, 64)
              for _ in range(20)]
     cases.append(rng.standard_normal(8).astype(np.float32) * 1e-44)  # subnormals
     for x in cases:

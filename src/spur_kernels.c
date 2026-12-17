@@ -1679,7 +1679,8 @@ static int _ksum_err_add(long long* eb,double err){
     unsigned long long bits; memcpy(&bits,&err,8);
     const int te=(int)((bits>>52)&0x7FF);
     unsigned long long tm=bits&((1ULL<<52)-1);
-    if(te==2047||(te==0&&tm==0)) return 1;   /* inf/nan impossible, 0 fine */
+    if(te==2047) return 0;                  /* inf/nan error: not exact */
+    if(te==0&&tm==0) return 1;
     if(te==0) return 0;                     /* subnormal double: cannot place */
     tm|=1ULL<<52;
     const int b=te-926+KSUM_EOFF;
