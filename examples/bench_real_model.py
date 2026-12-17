@@ -16,6 +16,9 @@ import sys
 import tempfile
 import time
 
+import numpy as np
+
+from spur_math.gguf import read_gguf
 from spur_math.gguf_sidecar import pack, unpack
 
 _N = 32
@@ -56,6 +59,13 @@ with tempfile.TemporaryDirectory() as d:
     ok = out["sha256"] == orig_sha
     print(f"rebuild sha256 ok: {ok}")
     assert ok
+    try:
+        meta, tens = read_gguf(gguf)
+        n = sum(int(np.prod(t.shape)) for t in tens.values())
+        sw = sum(float(np.abs(t).sum()) for t in tens.values())
+        print(f"read_gguf: {len(tens)} tensors, {n} elements, sum|w| {sw:.3f}")
+    except ValueError as exc:
+        print(f"read_gguf refused: {exc}")
     if cli:
         t0, s0, rc0 = run_llama(cli, gguf)
         t1, s1, rc1 = run_llama(cli, rebuilt)
