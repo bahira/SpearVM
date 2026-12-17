@@ -114,7 +114,8 @@ From the technique-synthesis track ([`docs/goal/findings.md`](docs/goal/findings
 | int8 KV cache + certified argmax (xeno bound) | 36 B/value vs 128 at dh=32 (3.56x smaller); score bound >= measured error (max 0.0289); 75.0% argmax certified, 0 disagreements | bound proved; 25% fall back |
 | Top-k C heap kernel | O(n log k), deterministic ties by smaller index, NaN skipped; matches stable argsort; drives `top_k` sampling | measured |
 | Batched generation + top-k/top-p sampling | `generate_batch` equals per-sequence `generate` exactly (equal and mixed lengths, cached and uncached, RoPE + window); `top_k=1` == greedy; `top_p` tiny == greedy; `top_p=1` == plain | exact |
-| Byte-level BPE tokenizer | 512 tokens on 30.3 kB docs: 1.85 B/token, train 1.5 s, encode 17.7 kB/s; exact roundtrip incl. invalid UTF-8; MiniGPT trains on its ids | works; slow encode |
+| Byte-level BPE tokenizer | 512 tokens on 30.3 kB docs: 1.85 B/token, train 1.5 s, heap encode 1486 kB/s (84x the naive scan, identical ids); exact roundtrip incl. invalid UTF-8; MiniGPT trains on its ids | works |
+| `.xnt` interop (xeno container) | `spur_math/xnt.py` reads/writes XNT1 (`magic | u32 hlen | JSON | blobs`, raw entries), zero-copy mmap; roundtrip and sha256 match xeno's `tensor_digest`; xeno's own `qwen4_xnt` reader (`_open_shard` + `iter_xnt_tensors`) reads our shard (verified locally, xeno repo + xeno_py present) | raw entries only; bf16 entries refused by name |
 | Training recipe | linear warmup + cosine `lr_at`, global-norm `clip_grads`, `train_step_accum`: accumulation equals one big batch (loss and params within 1e-5) | tested |
 | mmap checkpoint container (xeno shape) | 64-byte header + JSON index + CRC32 on header and payload; zero-copy `np.memmap` views; corruption/truncation raises; MiniGPT `save_mmap`/`load_mmap` bit-identical logits | verified |
 | Scale-up (~1M params, ctx 256) | 986,745 params (d=128, 4 heads, hidden 640, 4 layers): 12x2x256 train 1.0 s (6262 tok/s), loss 5.4304 -> 3.6629; cached decode 903 tok/s; perf registry JSON uploaded as CI artifact | 12 steps, smoke speed |
@@ -138,6 +139,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 | Training recipe | [`spur_math/train.py`](spur_math/train.py) | warmup + cosine LR, global-norm gradient clipping, gradient accumulation |
 | int8 KV bound | [`spur_math/kv8.py`](spur_math/kv8.py) | int8 key/value quantization, exact score bound, certified argmax, output bound |
 | Checkpoints | [`spur_math/checkpoint.py`](spur_math/checkpoint.py) | mmap container: 64-byte header, JSON index, CRC32, zero-copy views |
+| `.xnt` interop | [`spur_math/xnt.py`](spur_math/xnt.py) | read/write xeno's XNT1 shard container (raw entries, zero-copy mmap) |
 | Linear attention | [`spur_math/linear_attn.py`](spur_math/linear_attn.py) | O(N) prefix-scan operator with exact backward (numpy) + fused C scan kernel |
 | Speculative decoding | [`spur_math/spec_decode.py`](spur_math/spec_decode.py) | greedy draft/verify, cached greedy baseline, exact output |
 | Exact numerics | [`spur_math/exact.py`](spur_math/exact.py) | exponent-bucket exact sums/dots, Freivalds check, exact matmul audit |
@@ -157,7 +159,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 - Published Linux packaging needs a new release (PyPI 0.5.3 predates the bundled C source; the repo wheel now builds and runs in a clean-venv CI job).
 - The transformer prototypes are measured on a 0.1M-parameter char LM at short context - the qualitative findings (linear-attention quality wall, spec-decode overhead) reproduce published results, but the absolute numbers do not transfer to scale. The 1M-parameter bench is 12 training steps: a plumbing and speed smoke, not a quality claim.
 - The int8 KV cache (`kv8`) is a numpy reference with a proved score bound (75% certified argmax on random Gaussian data at dh=32, zero disagreements); it is not wired into MiniGPT inference and is not faster than fp32 - it is the memory path with an exactness certificate, the remaining rows must fall back to fp32.
-- The BPE tokenizer is pure Python: encode is O(n^2) worst case, ~17.7 kB/s at 512 merges on CI - enough to tokenize small corpora, not a fast production tokenizer.
+- The BPE tokenizer is pure Python: encode is a lazy heap over adjacent pairs (O(n log n), exact same output as the naive scan, tested), 1486 kB/s at 512 merges on CI.
 - No bf16/fp16 kernels: there is no avx512_bf16 hardware here to verify them against, and every number in this repo is measured.
 
 ---

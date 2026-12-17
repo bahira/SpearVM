@@ -225,8 +225,12 @@ their own certificates (see below).
 - **Batched generation + top-k/top-p sampling** - `generate_batch` equals one
   `generate` per seed exactly; `top_k=1` / tiny `top_p` == greedy.
 - **Byte-level BPE tokenizer** - 512 tokens on 30.3 kB docs = 1.85 B/token,
-  train 1.5 s, encode 17.7 kB/s; exact roundtrip, deterministic, JSON
-  save/load; MiniGPT trains on its ids.
+  train 1.5 s, heap encode 1486 kB/s (identical ids to the naive scan);
+  exact roundtrip, deterministic, JSON save/load; MiniGPT trains on its ids.
+- **`.xnt` interop (xeno)** - `spur_math/xnt.py`: reads/writes the XNT1
+  shard container (`magic | u32 hlen | JSON | blobs`, raw entries, zero-copy
+  mmap); verified against xeno's own reader locally. bf16 entries (XENO
+  codec) are refused by name.
 - **Training recipe** - warmup + cosine `lr_at`, global-norm `clip_grads`,
   `train_step_accum` (equals one big batch within 1e-5).
 - **mmap checkpoint container (xeno container shape)** - 64-byte header +

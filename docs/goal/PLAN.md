@@ -86,7 +86,11 @@ combinations - measured, not asserted.
   - Top-k heap kernel `spur_topk_f32` (O(n log k), stable ties).
   - Batched generation + top-k/top-p sampling (batch == per-seed generate).
   - Byte-level BPE (`spur_math/tokenizer.py`): 1.85 B/token at 512 tokens,
-    17.7 kB/s encode, exact roundtrip.
+    heap encode 1486 kB/s (84x the naive scan, identical ids), exact
+    roundtrip.
+  - `.xnt` interop (`spur_math/xnt.py`): XNT1 reader/writer for xeno's shard
+    container (raw entries, zero-copy mmap), cross-checked with xeno's own
+    `qwen4_xnt` reader locally.
   - Training recipe (`spur_math/train.py`): warmup+cosine, clip, accum ==
     big batch.
   - mmap CRC32 checkpoint container (`spur_math/checkpoint.py`) +

@@ -74,7 +74,7 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 |---|---|---|---|
 | XENO-BF16 v3 adaptive block codec | - | missing | weight codec lives in xeno; SpearVM has no bf16 path |
 | Zero-aware tANS-11 exponent-plane tier | - | missing | entropy coder, GPR-only decode, 8 KiB L1 table |
-| v7/v7e per-block router + `.xnt` container | - | missing | random-access blocks, mmap-friendly |
+| v7/v7e per-block router + `.xnt` container | `spur_math/xnt.py` | partial | XNT1 container read/write (raw entries, zero-copy mmap) verified against xeno's reader; the v7/v7e router + bf16 blob codec is still missing |
 | XPv4 exact dual-bound page search | - | missing | exact top-k skeleton with outward-rounded bounds |
 | INT8 pre-filter + exact re-rank | matmul kernels | partial | no search layer to plug it into |
 | XPv4Mmap out-of-core index | - | missing | tiny resident table + OS-mapped bulk |

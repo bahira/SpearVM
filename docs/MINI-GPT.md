@@ -124,14 +124,17 @@ numpy formula, training GEMM+GELU pre-activation bit-identical to
 `bench_scale` (prints one JSON line, uploaded as the `perf-registry`
 artifact) - results in [`docs/goal/findings.md`](goal/findings.md).
 
-Infra-round CI numbers (ubuntu, run 50137670719 on `691f4f7`): fused
+Infra-round CI numbers (ubuntu, run 50142808480 on `2fa898c`): fused
 attention 6.59x vs numpy at B=4 T=128 H=4 dh=32 (0.8 vs 5.6 ms) and 12.94x
 on single-token decode with T_all=256 (0.02 vs 0.26 ms), max diff 6.6e-7;
 GQA hkv=4/2/1 shrinks the KV cache 131/65.5/32.8 kB at ctx 256; int8 KV is
 3.56x smaller with bound >= error and 75% certified argmax, 0
 disagreements; BPE 512 tokens gives 1.85 B/token on the docs corpus
-(train 1.5 s, encode 17.7 kB/s); 1M-scale bench (986,745 params, ctx 256)
-1.0 s for 12x2x256 (6262 tok/s), cached decode 903 tok/s.
+(train 1.5 s, heap encode 1486 kB/s - identical ids to the naive scan);
+1M-scale bench (986,745 params, ctx 256) 1.0 s for 12x2x256 (6262 tok/s),
+cached decode 903 tok/s. (`2fa898c` also adds `spur_math/xnt.py`, the
+`.xnt` XNT1 reader/writer; the timings above except BPE are from
+`691f4f7`, the run that first measured them.)
 
 ## Measured run
 
@@ -165,7 +168,10 @@ asserted quantities (checkpoint identity, loss decrease) are checked by
 - The int8 KV cache is not wired into MiniGPT inference and is a numpy
   reference (memory + certificate path, no speed claim); ~25% of argmax
   rows at dh=32 are not certified and must fall back to fp32.
-- ByteBPE encoding is O(n^2) worst case in pure Python (`shortcut:` noted
-  in the module); fine for small corpora only.
+- ByteBPE encoding is pure Python but no longer quadratic: a lazy heap over
+  adjacent pairs, O(n log n), with output identical to the naive scan
+  (asserted in `tests/test_tokenizer.py`).
+- The `.xnt` interop (`spur_math/xnt.py`) handles raw entries only; XENO
+  bf16-compressed entries need xeno_py's codec and are refused by name.
 - `windows()` in the examples materialises every context window; for larger
   corpora use an index sampler instead.
