@@ -450,8 +450,9 @@ class MiniGPT:
                 dq[:, :, hh] = matmul_nt(Dqh, _contig(Dk[i, hh])).reshape(B, T, self.dh)
                 dk[:, :, hh] = matmul_nt(Dkh_, _contig(Dk[i, hh])).reshape(B, T, self.dh)
                 dv[:, :, hh] = matmul_nt(Dvh_, _contig(Dv[i, hh])).reshape(B, T, self.dh)
-            g.setdefault("Dk", np.zeros_like(self.params["Dk"]))[i] = gDk
-            g.setdefault("Dv", np.zeros_like(self.params["Dv"]))[i] = gDv
+            if self.train_bases:
+                g.setdefault("Dk", np.zeros_like(self.params["Dk"]))[i] = gDk
+                g.setdefault("Dv", np.zeros_like(self.params["Dv"]))[i] = gDv
         elif self.attn_layers[i] == "linear":
             dq, dk, dv = _linear_attn_backward(c["q"], c["k"], c["v"],
                                               c["concat"], dconcat)

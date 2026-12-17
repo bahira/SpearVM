@@ -76,6 +76,18 @@ def test_gradcheck_f64_mla_trained_bases():
     _fd_gradcheck(m, rng.integers(0, 7, (2, 5)), rng.integers(0, 7, (2, 5)))
 
 
+def test_mla_fixed_bases_train_step():
+    """Fixed bases (train_bases=False) must train without touching Dk/Dv."""
+    rng = np.random.default_rng(0)
+    m = MiniGPT(vocab=7, ctx=5, d=8, heads=2, hidden=9, seed=1, kv_rank=2)
+    Dk0 = m.Dk.copy()
+    opt = Adam(m, lr=1e-2)
+    X = rng.integers(0, 7, (2, 5))
+    train_step(m, opt, X, X)
+    assert np.array_equal(m.Dk, Dk0)
+    assert "Dk" not in m.params
+
+
 def test_mla_training_forward_matches_latent_inference():
     """With kv_rank the training forward runs the latent path: it must equal
     the incremental latent-cache decode (same weights, same rank)."""
