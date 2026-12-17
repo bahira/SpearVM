@@ -98,6 +98,24 @@ runs in it; figures that are only asserted are written as what the test proves.
 | `.xnt` bf16 entries | read and write through xeno_py's v7 codec when installed (roundtrip verified locally on the user's machine), injected codec tested on CI, refused by name without either | the codec itself is xeno's C library, not ported |
 | Real model end to end (`model-e2e` job) | Qwen2.5-0.5B-Instruct q4_k_m (491,400,032 B) downloaded on CI: sidecar 491,441,600 B (ratio 1.0001 - nothing to compress in a quantized model), rebuild sha256 exact; llama.cpp b13368 runs the rebuilt file with identical generated text; 28.61 vs 29.13 tok/s (32 tokens, 1 thread) | one model, one prompt, 32 tokens: throughput is indicative, not a benchmark of llama.cpp |
 
+## Infra round 3: the must-have top 10 (branch `audit/combo-exact-attn`)
+
+Ranked by (value x verifiability) / effort. Each row is asserted by a test in
+the suite; the CI run on the pushed commit re-verifies them on ubuntu.
+
+| Item | What was verified | Residual risk |
+|---|---|---|
+| GGUF quantized decoders (Q4_0, Q8_0, Q4_K, Q6_K) | Q8_0 at d=1 equals the int8 payload; Q4_0 against an independent per-element formula; Q4_K/Q6_K against an elementwise reference written from llama.cpp's `dequantize_row_*`; a non-block-multiple tensor raises; the real Qwen model is read in `model-e2e` | the bit layouts are a port of ggml-quants.c, not cross-checked against llama.cpp's binary output |
+| int8 KV inside MiniGPT (`kv_int8=True`) | the cache is >3x smaller (int8 codes + one f32 scale per row), logits drift < 0.5 vs the f32 cache with the same top-1, incremental decode equals the full forward within the bound, works with RoPE + window, rejects `kv_rank` and mixed attention | approximate: bounded, not bit-exact; per-row certification is not done inside the model |
+| Ellipsoid block bound (`kv8.block_ub`) | every mode (l1/ball/ellipsoid) dominates the exact max exhaustively; the ellipsoid is ~1.6x tighter than L1 on an anisotropic block; an unknown mode raises | the ellipsoid costs about the scores it replaces (printed by `bench_attn`); the ball wins on rank-1 blocks |
+| Exact election rule | `certified_argmax` with a deliberately over-estimated probe never certifies a wrong winner, while the bare probe argmax misses the exact winner on the same data (the I-09 pitfall) | documented: an election without the certificate is still unsafe |
+| VNNI i16 x i8 exact dot (`spur_dot_i16_i8`) | exact int64 vs the numpy reference over 13 lengths (tails, 8192 and 8193) and 200 random protocol cases; extreme values at the int16/int8 limits | the VNNI path is compiled but not executed on a non-VNNI machine (`has_vnni()` False here) |
+| MoE MLP with a top-k router (`spur_math/moe.py`) | top-1 equals the best expert, top-n equals the dense mixture, indices equal stable argsort, f64 gradcheck (which caught a gate double count in dx), load sums to 1 and is deterministic | the router is differentiable through the gates only (standard MoE) |
+| Exact-invariant battery (`tests/test_invariants.py`) | MLA absorbed vs latent 1.33e-15, chunked CE vs f64 4.44e-16, scan vs sequential 0.0, RoPE vs rotation matrix 1.11e-16, int8 err/bound 0.516 with 0 argmax disagreements, fused kernel vs numpy 1.09e-7 | fixed seeds: margins are measured, not proofs |
+| HF BPE vocabulary loader (`ByteBPE.from_hf`) | equals a hand-built ByteBPE on a synthetic GPT-2-style vocab, exact roundtrip on text and all 256 bytes, a merge at a wrong id raises, special tokens documented as ignored | not exercised on a real GPT-2 vocab.json |
+| int8 shortlist + adaptive-K exact rescore (`spur_math/shortlist.py`) | certified rows never disagree with the full exact argmax, K doubles on an adversarial row and still finds the exact max, a fixed K fails that row (the N-06 lesson pinned), with `Kmax` capped it says certified=False honestly | doubling is global: one hard row over-allocates K for the other pending rows (cost, not correctness) |
+| Cross-ISA invariant protocol (`tests/test_isa_invariant.py`) | the same property test runs against whichever path the CPU dispatches to; exact equality with the int64 reference is the pass criterion for any ISA |
+
 ## The honest lessons
 
 1. **The KV cache is the foundation.** Every technique surveyed (MLA,

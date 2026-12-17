@@ -81,9 +81,90 @@ def test_bad_magic_and_version(tmp_path):
 
 
 def test_quantized_type_raises_by_name(tmp_path):
-    p = _write_gguf(tmp_path / "q.gguf", [], [("q4", (32,), 2, b"\0" * 18)])
-    with pytest.raises(ValueError, match=r"Q4_0 \(2\)"):
+    p = _write_gguf(tmp_path / "q.gguf", [], [("q5", (32,), 6, b"\0" * 22)])
+    with pytest.raises(ValueError, match=r"Q5_0 \(6\)"):
         read_gguf(p)
+
+
+def _half_bytes(*xs):
+    return np.array(xs, np.float16).tobytes()
+
+
+def test_q8_0_and_q4_0_decode(tmp_path):
+    qs = np.array([-128, -3, 0, 7, 127] + [1] * 27, np.int8)
+    p = _write_gguf(tmp_path / "q8.gguf", [],
+                    [("w", (32,), 8, _half_bytes(1.0) + qs.tobytes())])
+    _, t = read_gguf(p)
+    # d = 1: the values are exactly the int8 payload
+    np.testing.assert_array_equal(t["w"], qs.astype(np.float32))
+
+    d = np.float16(0.5)
+    qs4 = np.arange(16, dtype=np.uint8) * 0x11
+    p = _write_gguf(tmp_path / "q4.gguf", [],
+                    [("w", (32,), 2, np.float16(d).tobytes() + qs4.tobytes())])
+    _, t = read_gguf(p)
+    want = np.empty(32, np.float32)
+    for j in range(16):                  # independent per-element formula
+        want[j] = (int(qs4[j]) & 0xF) - 8
+        want[j + 16] = (int(qs4[j]) >> 4) - 8
+    np.testing.assert_allclose(t["w"], want * np.float32(d), rtol=1e-7)
+
+    p = _write_gguf(tmp_path / "bad.gguf", [], [("w", (100,), 2, b"\0" * 72)])
+    with pytest.raises(ValueError, match="whole number of 32-element blocks"):
+        read_gguf(p)
+
+
+def _ref_q4_K(blk):
+    d = np.frombuffer(blk[0:2].tobytes(), np.float16)[0].astype(np.float32)
+    dmin = np.frombuffer(blk[2:4].tobytes(), np.float16)[0].astype(np.float32)
+    sc, qs = blk[4:16].astype(np.int32), blk[16:144].astype(np.int32)
+    y = np.empty(256, np.float32)
+    for it in range(4):
+        for up in range(2):
+            j = 2 * it + up
+            if j < 4:
+                s, m = sc[j] & 63, sc[j + 4] & 63
+            else:
+                s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4)
+                m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)
+            for l in range(32):
+                q = qs[it * 32 + l]
+                v = (q >> 4) if up else (q & 0xF)
+                y[it * 64 + up * 32 + l] = d * s * v - dmin * m
+    return y
+
+
+def _ref_q6_K(blk):
+    ql, qh = blk[0:128].astype(np.int32), blk[128:192].astype(np.int32)
+    sc = blk[192:208].view(np.int8).astype(np.int32)
+    d = np.frombuffer(blk[208:210].tobytes(), np.float16)[0].astype(np.float32)
+    y = np.empty(256, np.float32)
+    for n in range(2):
+        for l in range(32):
+            is_ = l // 16
+            q1 = (ql[n * 64 + l] & 0xF) | (((qh[n * 32 + l] >> 0) & 3) << 4)
+            q2 = (ql[n * 64 + l + 32] & 0xF) | (((qh[n * 32 + l] >> 2) & 3) << 4)
+            q3 = (ql[n * 64 + l] >> 4) | (((qh[n * 32 + l] >> 4) & 3) << 4)
+            q4 = (ql[n * 64 + l + 32] >> 4) | (((qh[n * 32 + l] >> 6) & 3) << 4)
+            y[n * 128 + l] = d * sc[is_] * (q1 - 32)
+            y[n * 128 + l + 32] = d * sc[is_ + 2] * (q2 - 32)
+            y[n * 128 + l + 64] = d * sc[is_ + 4] * (q3 - 32)
+            y[n * 128 + l + 96] = d * sc[is_ + 6] * (q4 - 32)
+    return y
+
+
+def test_q4_K_q6_K_against_elementwise_reference(tmp_path):
+    rng = np.random.default_rng(0)
+    q4k = rng.integers(0, 256, 144, dtype=np.uint8)
+    q6k = rng.integers(0, 256, 210, dtype=np.uint8)
+    q4k[0:4] = np.frombuffer(_half_bytes(0.5, 0.25), np.uint8)
+    q6k[208:210] = np.frombuffer(_half_bytes(0.5), np.uint8)
+    p = _write_gguf(tmp_path / "qk.gguf", [],
+                    [("a", (256,), 12, q4k.tobytes()),
+                     ("b", (256,), 14, q6k.tobytes())])
+    _, t = read_gguf(p)
+    np.testing.assert_allclose(t["a"], _ref_q4_K(q4k), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(t["b"], _ref_q6_K(q6k), rtol=1e-6, atol=1e-6)
 
 
 def test_bf16_raw_uint16_and_alignment(tmp_path):

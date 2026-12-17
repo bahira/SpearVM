@@ -1811,3 +1811,46 @@ void spur_gemv_bf16a_f32w_backward(const float* dy,const unsigned short* x,
         }
     }
 }
+
+/* ============= exact integer dot: int16 x int8 -> int64 =================
+   sum_k a[k]*b[k]. AVX-512 VNNI (_mm512_dpwssd_epi32) accumulates 32
+   int16 x int16 products per step into 16 int32 lanes; b is int8 widened
+   to int16 so every product is exact. Each lane sums 2 products per step:
+   with |a| <= 32767 and |b| <= 127 a lane stays below 2^31 for n <= 8192,
+   so longer inputs (and CPUs without VNNI) use the scalar int64 path -
+   the result is always exact int64. */
+int spur_cpu_vnni(void){
+#if defined(__x86_64__) || defined(_M_X64)
+    return __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vnni");
+#else
+    return 0;
+#endif
+}
+
+#ifdef SPIR_HAS_TARGET_ATTR
+__attribute__((target("avx512f,avx512bw,avx512vnni")))
+#endif
+static long long _dot_i16_i8_vnni(const short* a,const signed char* b,long long n){
+    __m512i acc=_mm512_setzero_si512();
+    long long i=0;
+    for(;i+32<=n;i+=32){
+        __m512i va=_mm512_loadu_si512((const void*)(a+i));
+        __m256i vb=_mm256_loadu_si256((const __m256i*)(const void*)(b+i));
+        acc=_mm512_dpwssd_epi32(acc,va,_mm512_cvtepi8_epi16(vb));
+    }
+    int lanes[16];
+    _mm512_storeu_si512((void*)lanes,acc);
+    long long s=0;
+    for(int l=0;l<16;l++) s+=lanes[l];
+    for(;i<n;i++) s+=(long long)a[i]*(long long)b[i];
+    return s;
+}
+
+long long spur_dot_i16_i8(const short* a,const signed char* b,long long n){
+    if(n<=8192&&spur_cpu_vnni()) return _dot_i16_i8_vnni(a,b,n);
+    long long s=0;
+    for(long long i=0;i<n;i++) s+=(long long)a[i]*(long long)b[i];
+    return s;
+}

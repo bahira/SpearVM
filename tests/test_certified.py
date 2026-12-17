@@ -44,3 +44,20 @@ def test_certified_argmax_never_disagrees_with_dense():
         rates[k] = cert / samples
     assert rates[7] == 1.0
     assert rates[3] > rates[0] and rates[5] > rates[3]
+
+
+def test_overestimated_probe_is_only_safe_because_of_the_certificate():
+    """The election may be seeded with an over-estimated probe max (the
+    xpv4 I-09 pitfall): a certified result must still equal the exact
+    argmax of the true scores, while the bare probe argmax can miss it."""
+    rng = np.random.default_rng(2)
+    naive_misses = 0
+    for _ in range(300):
+        exact = rng.standard_normal(16) * 5
+        err = np.abs(rng.standard_normal(16)) * 2
+        probe = exact + rng.uniform(-1, 1, 16) * err      # within the bounds
+        a, ok = certified_argmax(probe, err)
+        if ok:
+            assert a == int(np.argmax(exact))
+        naive_misses += int(np.argmax(probe) != np.argmax(exact))
+    assert naive_misses > 0        # the pitfall is real on this data

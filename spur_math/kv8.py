@@ -97,3 +97,33 @@ def attn_int8(q, k8, v8, scale=None, t_past=0, start=0, window=None):
         (0.5 * vs[..., 0].max(axis=1))[:, None, :, None], (B, T, H, dh))
     return dict(scores_hat=scores, ub=ub, argmax=top, certified=certified,
                 out=out, out_bound=out_bound)
+
+def block_ub(q, keys, mode="ellipsoid"):
+    """Upper bound on max_t q.k_t over one block of keys (pruning bound).
+
+    q (T, dh) float; keys (N, dh) float (a block, any dtype) -> ub (T,).
+    Every mode is a valid upper bound (asserted exhaustively in the tests):
+      'l1'        ||q||_1 * max_t ||k_t||_inf      (elementwise worst case)
+      'ball'      q.c + ||q||_2 * max_t ||k_t - c||_2, c = mean(keys)
+      'ellipsoid' q.c + ||(K - c) q^T||_2           (Cauchy-Schwarz over the
+                  block; tighter than L1 when the offsets spread in many
+                  directions, but it sums over the block, so a rank-1 block
+                  pays up to a sqrt(N) RMS slack that 'ball' avoids). It
+                  costs one (N, dh) x (dh, T) product, i.e. about the same
+                  as the exact scores it replaces - measured in
+                  examples/bench_attn.py, so pruning must save more than it
+                  costs (bahira/experiments measured bounds that did not).
+    """
+    q = np.asarray(q, dtype=np.float64)
+    K = np.asarray(keys, dtype=np.float64)
+    c = K.mean(axis=0)
+    qc = q @ c
+    if mode == "l1":
+        return np.abs(q).sum(-1) * np.abs(K).max()
+    if mode == "ball":
+        r = np.linalg.norm(K - c, axis=1).max()
+        return qc + np.linalg.norm(q, axis=-1) * r
+    if mode == "ellipsoid":
+        D = K - c
+        return qc + np.linalg.norm(q @ D.T, axis=-1)
+    raise ValueError(f"unknown bound mode {mode!r}")

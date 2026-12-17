@@ -2,7 +2,7 @@
 argmax with zero disagreements, output bound, memory ratio."""
 import numpy as np
 
-from spur_math.kv8 import attn_int8, dequantize, quantize, score_bound
+from spur_math.kv8 import attn_int8, block_ub, dequantize, quantize, score_bound
 
 
 def test_quantize_error_within_half_scale():
@@ -93,3 +93,30 @@ def test_memory_ratio():
     x = np.zeros((1, 64, 4, 32), np.float32)
     codes, scales = quantize(x)
     assert x.nbytes / (codes.nbytes + scales.nbytes) > 3.5
+
+
+def test_block_ub_dominates_the_exact_max():
+    """Every pruning bound is an upper bound, for every row and block."""
+    rng = np.random.default_rng(7)
+    for N, dh in [(16, 8), (64, 16), (256, 32)]:
+        K = rng.standard_normal((N, dh))
+        q = rng.standard_normal((5, dh))
+        exact = (q @ K.T).max(-1)
+        for mode in ("l1", "ball", "ellipsoid"):
+            ub = block_ub(q, K, mode)
+            assert (ub >= exact - 1e-9).all(), (mode, N, dh)
+
+
+def test_ellipsoid_is_tighter_on_anisotropic_blocks():
+    """A block spread along one direction: the ellipsoid bound is much
+    tighter than the L1 worst case."""
+    rng = np.random.default_rng(8)
+    N, dh = 64, 16
+    K = rng.standard_normal((N, 1)) @ rng.standard_normal((1, dh)) * 3.0
+    q = rng.standard_normal((4, dh))
+    exact = (q @ K.T).max(-1)
+    e = (block_ub(q, K, "ellipsoid") - exact).mean()
+    l1 = (block_ub(q, K, "l1") - exact).mean()
+    assert e < 0.8 * l1      # measured ~1.6x tighter on this block
+    with np.testing.assert_raises(ValueError):
+        block_ub(q, K, "nope")

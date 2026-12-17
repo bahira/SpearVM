@@ -29,6 +29,77 @@ _TYPE_NAMES = {2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0",
 _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f",
            7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
+# quantized block layouts: type id -> (elements per block, bytes per block),
+# ported from llama.cpp ggml-quants.c dequantize_row_* (QK_K = 256)
+_BLOCKS = {2: (32, 18),        # Q4_0:  half d; u8 qs[16]
+           8: (32, 34),       # Q8_0:  half d; i8 qs[32]
+           12: (256, 144),    # Q4_K:  half d, half dmin, u8 scales[12], u8 qs[128]
+           14: (256, 210)}    # Q6_K:  u8 ql[128], u8 qh[64], i8 scales[16], half d
+
+
+def _half_to_f32(h):
+    """(nb, 2) uint8 little-endian fp16 pairs -> float32 (nb,)."""
+    return np.ascontiguousarray(h).view(np.float16).astype(np.float32).ravel()
+
+
+def _dequant(ttype, raw):
+    """Whole ggml blocks (uint8) -> float32 values, block by block."""
+    if ttype == 2:                                   # Q4_0
+        b = raw.reshape(-1, 18)
+        d = _half_to_f32(b[:, :2])
+        qs = b[:, 2:]
+        lo = (qs & 0x0F).astype(np.int8) - 8
+        hi = (qs >> 4).astype(np.int8) - 8
+        return (np.concatenate([lo, hi], axis=1) * d[:, None]).ravel()
+    if ttype == 8:                                   # Q8_0
+        b = raw.reshape(-1, 34)
+        d = _half_to_f32(b[:, :2])
+        qs = np.ascontiguousarray(b[:, 2:]).view(np.int8).astype(np.float32)
+        return (qs * d[:, None]).ravel()
+    if ttype == 12:                                  # Q4_K
+        b = raw.reshape(-1, 144)
+        d = _half_to_f32(b[:, 0:2])
+        dmin = _half_to_f32(b[:, 2:4])
+        sc = b[:, 4:16].astype(np.int32)
+        qs = b[:, 16:144].astype(np.int32)
+        out = np.empty((b.shape[0], 256), np.float32)
+        for j in range(8):                           # get_scale_min_k4
+            if j < 4:
+                s, m = sc[:, j] & 63, sc[:, j + 4] & 63
+            else:
+                s = (sc[:, j + 4] & 0xF) | ((sc[:, j - 4] >> 6) << 4)
+                m = (sc[:, j + 4] >> 4) | ((sc[:, j] >> 6) << 4)
+            it, up = j // 2, j % 2
+            q = qs[:, it * 32:(it + 1) * 32]
+            v = (q >> 4) if up else (q & 0xF)
+            out[:, it * 64 + up * 32:it * 64 + up * 32 + 32] = (
+                (d * s.astype(np.float32))[:, None] * v
+                - (dmin * m.astype(np.float32))[:, None])
+        return out.ravel()
+    if ttype == 14:                                  # Q6_K
+        b = raw.reshape(-1, 210)
+        ql = b[:, 0:128].astype(np.int32)
+        qh = b[:, 128:192].astype(np.int32)
+        sc = np.ascontiguousarray(b[:, 192:208]).view(np.int8).astype(np.int32)
+        d = _half_to_f32(b[:, 208:210])
+        out = np.empty((b.shape[0], 256), np.float32)
+        for n in range(2):
+            qln = ql[:, n * 64:(n + 1) * 64]
+            qhn = qh[:, n * 32:(n + 1) * 32]
+            for l in range(32):
+                is_ = l // 16
+                q1 = (qln[:, l] & 0xF) | (((qhn[:, l] >> 0) & 3) << 4)
+                q2 = (qln[:, l + 32] & 0xF) | (((qhn[:, l] >> 2) & 3) << 4)
+                q3 = (qln[:, l] >> 4) | (((qhn[:, l] >> 4) & 3) << 4)
+                q4 = (qln[:, l + 32] >> 4) | (((qhn[:, l] >> 6) & 3) << 4)
+                base = n * 128
+                out[:, base + l] = (d * sc[:, is_].astype(np.float32)) * (q1 - 32)
+                out[:, base + l + 32] = (d * sc[:, is_ + 2].astype(np.float32)) * (q2 - 32)
+                out[:, base + l + 64] = (d * sc[:, is_ + 4].astype(np.float32)) * (q3 - 32)
+                out[:, base + l + 96] = (d * sc[:, is_ + 6].astype(np.float32)) * (q4 - 32)
+        return out.ravel()
+    raise ValueError("not a quantized type")
+
 
 def _read_string(f):
     n, = struct.unpack("<Q", f.read(8))
@@ -84,23 +155,36 @@ def read_gguf(path):
     """Read a GGUF v2/v3 file -> (meta dict, tensors dict name -> np.ndarray).
 
     F32/F16 tensors are float32/float16 np.memmap views (zero-copy); BF16
-    tensors are raw uint16 bit patterns and set meta["bf16"]. Quantized types
-    raise ValueError.
+    tensors are raw uint16 bit patterns and set meta["bf16"]. Q4_0, Q8_0,
+    Q4_K and Q6_K are dequantized to float32 (a decoded copy, not a view);
+    any other quantized type raises ValueError.
     """
     meta, infos, data_start = read_gguf_header(path)
     size = os.path.getsize(path)
     tensors = {}
     for name, shape, ttype, offset in infos:
-        if ttype not in _TYPES:
+        if ttype not in _TYPES and ttype not in _BLOCKS:
             raise ValueError("unsupported ggml type %s (%d) for tensor '%s'"
                              % (_TYPE_NAMES.get(ttype, "unknown"), ttype, name))
         if name in tensors:
             raise ValueError("duplicate tensor name '%s'" % name)
+        n = math.prod(shape)
+        start = data_start + offset
+        if ttype in _BLOCKS:
+            qk, bsz = _BLOCKS[ttype]
+            if n % qk:
+                raise ValueError("tensor '%s': %d elements is not a whole "
+                                 "number of %d-element blocks" % (name, n, qk))
+            nbytes = n // qk * bsz
+            if start + nbytes > size:
+                raise ValueError("tensor '%s' is truncated" % name)
+            raw = np.memmap(path, dtype=np.uint8, mode="r", offset=start,
+                            shape=(nbytes,))
+            tensors[name] = _dequant(ttype, raw).reshape(shape)
+            continue
         dtype = _TYPES[ttype]
         if ttype == 30:
             meta["bf16"] = "BF16 tensors are raw uint16 bit patterns"
-        n = math.prod(shape)
-        start = data_start + offset
         if start + n * np.dtype(dtype).itemsize > size:
             raise ValueError("tensor '%s' is truncated" % name)
         if n:

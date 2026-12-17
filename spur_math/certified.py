@@ -37,7 +37,12 @@ def certified_argmax(scores, err):
     """(argmax, certified) from truncated scores and per-class error bounds
     |score - score_trunc| <= err. Certified iff for every competitor j the
     margin beats err_a + err_j; ties go to the lower index, so the strict /
-    non-strict split is xeno's: margin > bound vs j < a, >= bound vs j > a."""
+    non-strict split is xeno's: margin > bound vs j < a, >= bound vs j > a.
+
+    The candidate may come from approximate (over-estimated) scores: the
+    certificate, never the election, decides - an election seeded with an
+    approximate max is only a pitfall when its result is trusted without
+    this check (bahira/experiments I-09: the exact winner lost 12/16)."""
     scores = np.asarray(scores, dtype=np.float64)
     err = np.asarray(err, dtype=np.float64)
     a = int(np.argmax(scores))              # first max on ties

@@ -108,3 +108,17 @@ m64.params = {k: x.astype(np.float64) for k, x in m32.params.items()}
 idx = rng.integers(0, 9, (2, 8))
 print("MiniGPT GQA f32 kernel vs f64 numpy logits, max |diff|:",
       float(np.abs(m32._forward(idx)[0] - m64._forward(idx)[0]).max()))
+
+# pruning bounds vs the exact scores they replace (the honest cost check)
+from spur_math.kv8 import block_ub
+
+N, dh = 512, 32
+K = rng.standard_normal((N, dh))
+q = rng.standard_normal((8, dh))
+exact = (q @ K.T).max(-1)
+for mode in ("l1", "ball", "ellipsoid"):
+    ub = block_ub(q, K, mode)
+    tm = bench(lambda: block_ub(q, K, mode), 20)
+    print(f"bound {mode:9s}: {tm * 1e3:6.3f} ms  mean slack {float((ub - exact).mean()):8.3f}")
+t_ex = bench(lambda: (q @ K.T).max(-1), 20)
+print(f"exact scores     : {t_ex * 1e3:6.3f} ms")

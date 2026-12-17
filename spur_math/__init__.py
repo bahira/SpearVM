@@ -662,3 +662,28 @@ def gemv_bf16a_f32w_backward(dy, x, w):
                    dw.ctypes.data_as(_PF), ctypes.c_longlong(m),
                    ctypes.c_longlong(n))
     return dx, dw
+
+
+_cpu_vnni = _dll.spur_cpu_vnni
+_cpu_vnni.restype = ctypes.c_int
+_dot_i16_i8 = _dll.spur_dot_i16_i8
+_dot_i16_i8.argtypes = [ctypes.POINTER(ctypes.c_short),
+                       ctypes.POINTER(ctypes.c_byte), ctypes.c_longlong]
+_dot_i16_i8.restype = ctypes.c_longlong
+
+
+def has_vnni():
+    """True when the CPU has AVX-512 VNNI (the int16 x int8 dot fast path)."""
+    return bool(_cpu_vnni())
+
+
+def dot_i16_i8(a, b):
+    """Exact int64 dot of int16 x int8 in the C kernel (AVX-512 VNNI when the
+    CPU has it, scalar otherwise - same exact result)."""
+    a = np.ascontiguousarray(a, dtype=np.int16).ravel()
+    b = np.ascontiguousarray(b, dtype=np.int8).ravel()
+    if a.size != b.size:
+        raise ValueError(f"dot_i16_i8: {a.size} vs {b.size} elements")
+    return int(_dot_i16_i8(a.ctypes.data_as(ctypes.POINTER(ctypes.c_short)),
+                          b.ctypes.data_as(ctypes.POINTER(ctypes.c_byte)),
+                          ctypes.c_longlong(a.size)))

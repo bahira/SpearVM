@@ -1,8 +1,30 @@
 """Byte-level BPE: exact byte roundtrip, determinism, save/load, compression,
-and MiniGPT accepts BPE token ids."""
-import numpy as np
+GPT-2-style vocab loading, and MiniGPT accepts BPE token ids."""
+import json
 
-from spur_math.tokenizer import ByteBPE
+import numpy as np
+import pytest
+
+from spur_math.tokenizer import ByteBPE, bytes_to_unicode
+
+
+def _write_hf(tmp_path, merge_pairs, specials=()):
+    """Tiny GPT-2-style vocab.json + merges.txt for merge_pairs (id pairs in
+    rank order). Returns (vocab path, merges path)."""
+    esc = bytes_to_unicode()
+    tokens = {b: esc[b] for b in range(256)}       # id -> escaped token
+    vocab = {esc[b]: b for b in range(256)}
+    lines = []
+    for r, (a, b) in enumerate(merge_pairs):
+        tokens[256 + r] = tokens[a] + tokens[b]
+        vocab[tokens[256 + r]] = 256 + r
+        lines.append(f"{tokens[a]} {tokens[b]}")
+    for token, i in specials:
+        vocab[token] = i
+    vp, mp = tmp_path / "vocab.json", tmp_path / "merges.txt"
+    vp.write_text(json.dumps(vocab))
+    mp.write_text("\n".join(lines) + "\n")
+    return vp, mp
 
 
 def test_bpe_roundtrip_and_compression():
@@ -73,3 +95,41 @@ def test_bpe_ids_train_minigpt():
     for _ in range(5):
         l1 = train_step(m, opt, X[:32], y[:32])
     assert np.isfinite(l1) and l1 < l0
+
+
+def test_from_hf_matches_manual(tmp_path):
+    pairs = [(97, 98), (256, 99), (98, 99), (104, 105)]   # ab, abc, bc, hi
+    vp, mp = _write_hf(tmp_path, pairs)
+    tok = ByteBPE.from_hf(vp, mp)
+    manual = ByteBPE(pairs)
+    assert tok.merges == manual.merges
+    text = "abc hi cab abracadabra"
+    assert tok.encode(text) == manual.encode(text)
+    assert tok.decode(tok.encode(text)) == text.encode()
+    raw = bytes(range(256))
+    assert tok.decode(tok.encode(raw)) == raw
+    # merges_txt omitted: the same merges are derived from the vocab by rank
+    assert ByteBPE.from_hf(vp).merges == tok.merges
+
+
+def test_from_hf_rejects_bad_merge_id(tmp_path):
+    esc = bytes_to_unicode()
+    vocab = {esc[b]: b for b in range(256)}
+    vocab[esc[97] + esc[98]] = 256
+    vocab[esc[97] + esc[98] + esc[99]] = 999          # rank 1 must be 257
+    vp, mp = tmp_path / "vocab.json", tmp_path / "merges.txt"
+    vp.write_text(json.dumps(vocab))
+    mp.write_text(f"{esc[97]} {esc[98]}\n{esc[97] + esc[98]} {esc[99]}\n")
+    with pytest.raises(ValueError, match="expected 257"):
+        ByteBPE.from_hf(vp, mp)
+
+
+def test_from_hf_ignores_special_tokens(tmp_path):
+    # Documented policy: non-byte, non-merge ids are accepted and ignored.
+    vp, _ = _write_hf(tmp_path, [(97, 98)],
+                     specials=[("<|endoftext|>", 50256)])
+    tok = ByteBPE.from_hf(vp)
+    assert tok.merges == [(97, 98)] and tok.vocab_size == 257
+    ids = tok.encode("<|endoftext|>")
+    assert 50256 not in ids and max(ids) < 257
+    assert tok.decode(ids) == b"<|endoftext|>"

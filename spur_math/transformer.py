@@ -59,7 +59,8 @@ def _parse_attn(attn):
 class MiniGPT:
     def __init__(self, vocab, ctx=32, d=64, heads=2, hidden=128, seed=0,
                  dtype=np.float32, attn="softmax", kv_rank=None, window=None,
-                 pos="learned", train_bases=False, n_kv_heads=None):
+                 pos="learned", train_bases=False, n_kv_heads=None,
+                 kv_int8=False):
         assert d % heads == 0
         assert pos in ("learned", "rope")
         if window is not None:
@@ -75,7 +76,13 @@ class MiniGPT:
         self.hidden = hidden
         self.attn_layers = _parse_attn(attn)
         self.n_layers = L = len(self.attn_layers)
+        self.kv_int8 = bool(kv_int8)
+        if self.kv_int8:
+            assert kv_rank is None, "kv_int8 is incompatible with kv_rank"
+            assert all(a == "softmax" for a in self.attn_layers), \
+                "kv_int8 needs softmax attention in every layer"
         self.kv_rank = kv_rank
+        self.window = window
         self.window = window
         self.pos = pos
         self.train_bases = bool(train_bases)
@@ -270,6 +277,23 @@ class MiniGPT:
                 out[b, :, hh] = matmul_nt(o, _contig(Dv[hh]))         # (T, dh)
         return out
 
+    def _kv_store(self, e, k, v):
+        """Write the (already windowed) keys/values into a cache entry."""
+        if self.kv_int8:
+            from . import kv8
+            e["kc"], e["ks"] = kv8.quantize(k)
+            e["vc"], e["vs"] = kv8.quantize(v)
+        else:
+            e["k"], e["v"] = k, v
+
+    def _kv_load(self, e):
+        """Read (k, v) back from a cache entry, dequantizing if int8."""
+        if self.kv_int8:
+            from . import kv8
+            return kv8.dequantize(e["kc"], e["ks"]), kv8.dequantize(e["vc"], e["vs"])
+        return e["k"], e["v"]
+
+
     def _forward(self, idx, kv=None):
         """kv: per-layer inference caches [{pos, k, v}, ...] - when given,
         only the new tokens are processed and each cache is extended in
@@ -358,8 +382,9 @@ class MiniGPT:
                     extra = dict(mla=True, ql=ql, kl=kl, vl=vl, out_l=out_l)
                 else:
                     if kv is not None and t_past:
-                        k = np.concatenate([kv[i]["k"], k], axis=1)
-                        v = np.concatenate([kv[i]["v"], v], axis=1)
+                        k_old, v_old = self._kv_load(kv[i])
+                        k = np.concatenate([k_old, k], axis=1)
+                        v = np.concatenate([v_old, v], axis=1)
                     start = kv[i].get("start", 0) if kv is not None else 0
                     if kv is not None and bound is not None \
                             and k.shape[1] > bound:
@@ -373,7 +398,7 @@ class MiniGPT:
                                                   keep_probs=kv is None,
                                                   window=self.window, start=start)
                     if kv is not None:
-                        kv[i]["k"], kv[i]["v"] = k, v
+                        self._kv_store(kv[i], k, v)
                         kv[i]["pos"], kv[i]["start"] = t_past + T, start
                 attn = matmul_nt(concat.reshape(-1, self.d),
                                  p[f"Wo.{i}"]).reshape(B, T, self.d)
