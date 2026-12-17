@@ -21,7 +21,8 @@ from spur_math.gguf_sidecar import pack, unpack
 _N = 32
 _PROMPT = "The capital of France is"
 _NOISE = re.compile(r"(tokens per second|eval time|load time|sampling time|"
-                    r"llama_|load_tensors|print_info|ggml_|build:)")
+                    r"llama_|load_tensors|print_info|ggml_|build:|"
+                    r"\d+\.\d+ t/s|^>\s*$|Exiting)")
 
 
 def run_llama(cli, model):
@@ -51,5 +52,6 @@ with tempfile.TemporaryDirectory() as d:
         t0, s0, rc0 = run_llama(cli, gguf)
         t1, s1, rc1 = run_llama(cli, rebuilt)
         print(f"llama-cli exit {rc0}/{rc1}  identical text: {t0 == t1}")
+        assert t0 == t1, "the rebuilt GGUF does not generate like the original"
         print(f"tokens/s: original {s0:.2f}  rebuilt {s1:.2f}  ({_N} tokens)")
         print(f"generated tail: {t0.strip()[-90:]!r}")
