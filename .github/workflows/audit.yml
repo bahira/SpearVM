@@ -115,6 +115,10 @@ jobs:
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_sidecar.py
 
+      - name: BF16 x FP32 GEMV bench (speed, bandwidth)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_bf16.py
+
       - name: Scale bench (~1M params, ctx 256) + perf registry
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_scale.py perf_registry.json
@@ -123,6 +127,46 @@ jobs:
         with:
           name: perf-registry
           path: branch/perf_registry.json
+
+  model-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Deps
+        run: pip install numpy
+
+      - name: Compile kernels
+        run: gcc -O3 -mavx2 -mfma -fopenmp -shared -o spur_math/libspur_kernels.so src/spur_kernels.c
+
+      - name: Download Qwen2.5-0.5B-Instruct GGUF (q4_k_m)
+        run: |
+          curl -L --fail -o model.gguf \
+            https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+          ls -l model.gguf
+
+      - name: Download llama.cpp prebuilt binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo ggml-org/llama.cpp --json tagName --jq .tagName)
+          name=$(gh release view --repo ggml-org/llama.cpp --json assets --jq '.assets[].name' | grep 'bin-ubuntu-x64.zip' | head -1)
+          echo "llama.cpp $tag asset $name"
+          curl -L --fail -o llama.zip "https://github.com/ggml-org/llama.cpp/releases/download/$tag/$name"
+          unzip -q llama.zip -d llama
+          find llama -name 'llama-cli' -type f
+
+      - name: Sidecar on a real model + tokens/s
+        env:
+          PYTHONPATH: .
+        run: |
+          cli=$(find llama -name 'llama-cli' -type f | head -1)
+          export LD_LIBRARY_PATH="$(dirname "$cli"):$LD_LIBRARY_PATH"
+          python examples/bench_real_model.py model.gguf "$cli"
 
   package:
     runs-on: ubuntu-latest

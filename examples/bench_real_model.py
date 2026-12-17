@@ -1,0 +1,55 @@
+"""Real-model validation of the GGUF sidecar + llama.cpp throughput.
+
+    python examples/bench_real_model.py model.gguf [path/to/llama-cli]
+
+Packs the model with the lossless sidecar, rebuilds it and asserts the
+sha256 matches. With llama-cli it then generates 32 tokens at temperature 0
+from the original and from the rebuilt file, checks that both texts are
+identical and prints tokens/s for each - the rebuilt file must run exactly
+like the original.
+"""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+from spur_math.gguf_sidecar import pack, unpack
+
+_N = 32
+_PROMPT = "The capital of France is"
+_NOISE = re.compile(r"(tokens per second|eval time|load time|sampling time|"
+                    r"llama_|load_tensors|print_info|ggml_|build:)")
+
+
+def run_llama(cli, model):
+    t = time.perf_counter()
+    p = subprocess.run([cli, "-m", model, "-p", _PROMPT, "-n", str(_N),
+                        "--temp", "0", "-t", "2", "--seed", "1"],
+                       capture_output=True, text=True, timeout=900)
+    dt = time.perf_counter() - t
+    text = "\n".join(l for l in p.stdout.splitlines() if not _NOISE.search(l))
+    m = re.findall(r"([0-9.]+) tokens per second", p.stdout + p.stderr)
+    return text, (float(m[-1]) if m else _N / dt), p.returncode
+
+
+gguf = sys.argv[1]
+cli = sys.argv[2] if len(sys.argv) > 2 else None
+st = pack(gguf)
+print(f"sidecar: {st['gguf_size']} B -> {st['sidecar_size']} B "
+      f"(ratio {st['ratio']:.4f}), bf16 tensors compressed {st['bf16_compressed']}")
+with tempfile.TemporaryDirectory() as d:
+    rebuilt = os.path.join(d, "rebuilt.gguf")
+    out = unpack(st["path"], rebuilt)
+    orig_sha = hashlib.sha256(open(gguf, "rb").read()).hexdigest()
+    ok = out["sha256"] == orig_sha
+    print(f"rebuild sha256 ok: {ok}")
+    assert ok
+    if cli:
+        t0, s0, rc0 = run_llama(cli, gguf)
+        t1, s1, rc1 = run_llama(cli, rebuilt)
+        print(f"llama-cli exit {rc0}/{rc1}  identical text: {t0 == t1}")
+        print(f"tokens/s: original {s0:.2f}  rebuilt {s1:.2f}  ({_N} tokens)")
+        print(f"generated tail: {t0.strip()[-90:]!r}")
