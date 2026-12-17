@@ -138,6 +138,7 @@ jobs:
         run: |
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install dist/*.whl
+          cd /tmp   # leave the checkout so the installed wheel is what loads
           /tmp/venv/bin/python - <<'PY'
           import numpy as np, spur_math as s
           x = np.linspace(-2, 2, 9, dtype=np.float32)
