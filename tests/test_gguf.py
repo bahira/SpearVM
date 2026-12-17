@@ -81,8 +81,8 @@ def test_bad_magic_and_version(tmp_path):
 
 
 def test_quantized_type_raises_by_name(tmp_path):
-    p = _write_gguf(tmp_path / "q.gguf", [], [("q5", (32,), 6, b"\0" * 22)])
-    with pytest.raises(ValueError, match=r"Q5_0 \(6\)"):
+    p = _write_gguf(tmp_path / "q.gguf", [], [("q51", (32,), 7, b"\0" * 24)])
+    with pytest.raises(ValueError, match=r"Q5_1 \(7\)"):
         read_gguf(p)
 
 
