@@ -77,6 +77,24 @@ All numbers from the ubuntu CI run on `691f4f7` (`suite`, `bench-ab`,
 | 9. Packaging | `package` job: `python -m build --sdist --wheel`, wheel installed in a fresh venv, imported from `/tmp` (not the checkout), compiled `spur_math/src/spur_kernels.c` with gcc, ran gelu/attn_kernel/topk/MiniGPT | Windows wheel still ships the local MinGW DLL; PyPI publish is a separate manual step |
 | 10. Scale-up + perf registry | `bench_scale.py`: 986,745 params (d=128, 4 heads, hidden 640, 4 layers), ctx 256: 12x2x256 train 1.0 s (6262 tok/s), loss 5.4304 -> 3.6629; cached decode 32 tokens 35.4 ms (903 tok/s); JSON line uploaded as `perf-registry` artifact | 12 steps on a char LM: plumbing/speed smoke, not a quality claim |
 
+## Infra round 2: the xeno-family top picks (CI run 50159726342 on `b224905`)
+
+From `survey-xeno-family.md`. The suite is green (381 passed, 2 skipped) and the
+numbers below are either copied from that run's log or asserted by a test that
+runs in it; figures that are only asserted are written as what the test proves.
+
+| Item | What was verified | Residual risk |
+|---|---|---|
+| BF16 x FP32 AVX2 GEMV (`spur_gemv_bf16a_f32w`, `gemv_bf16a_f32w`) | the widening matches an independent scalar formula on 2000 random bit patterns (incl. +/-0, inf, NaN); the GEMV matches a float64 matvec at 1e-5 for shapes with and without a non-multiple-of-8 tail; wrong x length raises | no speed claim measured yet |
+| Exact lazy sampler (`spur_math/sampling.py`) | exact integer law (200k draws within 4 sigma), 0 evaluations when bounds are tight (squeeze), ~1 evaluation/draw otherwise, works on a memmap checkpoint; cap forces the dense path | zero-weight items never drawn but their upper bound is still probed |
+| Kulisch exact f32 sum (`spur_kulisch_sum_f32`, `kulisch_sum`) | exact flag is a proof (two-sum invariant): when True the double equals the Fraction sum (and fsum); `[1e16, 1, -1e16, 1] -> 2.0` exact; `2^60 + 2^-60` flagged inexact; NaN/Inf explicit | a non-finite residual is reported as not exact, never wrong-exact |
+| Quality gate (`spur_math/quality.py`) | identity quantizer gives ratio exactly 1.0; a 1-bit-mantissa quantizer keeps cosine > 0.99 while PPL ratio > 1.2 (the xeno lesson: cosine does not bound quality); deciles decrease with magnitude; killed fraction equals the hand count; swap does not mutate the model | ratio margin depends on the short deterministic training run |
+| Margin certificate (`spur_math/margins.py`) | 375 exhaustive configurations cross-checked against brute force (a cert exists exactly when one class wins every completion); tampered certs rejected; ties never certified | O(C^2 d) certify, fine for small C |
+| Top7-3Bit codec (`spur_math/bf16_codec.py`) | bit-exact roundtrip (random, skewed, all-zero, non-multiple-of-8, NaN/Inf patterns); LUT ascending and truly the 7 most frequent exponents; raw fallback when not smaller; truncated payload raises | shape is metadata, not counted in the size |
+| GGUF reader (`spur_math/gguf.py`) | hand-built v3 file roundtrip (metadata scalars/arrays/strings, F32/F16/BF16 tensors, memmap views, non-default alignment); bad magic/version, quantized type by name, truncation all raise | a hand-built file only verifies our reading of the spec |
+| GGUF sidecar (`spur_math/gguf_sidecar.py`) | CI: `GGUF 147584 B -> sidecar 126054 B (ratio 0.854)`, one bf16 tensor compressed, `rebuild sha256 ok: True`, pack/unpack 3.7 ms; quantized tensors and a no-tensor file roundtrip raw; a corrupted sidecar byte is rejected by the CRC | BF16 entries only; no real llama.cpp model on the runner |
+| Content-addressed JIT cache (`spur_math/_jit.py`) | the digest tracks source and header bytes (unit test on a temp tree); the cached build is reused; the shipped wheel library is the fallback without a compiler | SPUR_CACHE_DIR shares one directory between concurrent builds (atomic rename) |
+
 ## The honest lessons
 
 1. **The KV cache is the foundation.** Every technique surveyed (MLA,
@@ -126,6 +144,13 @@ All numbers from the ubuntu CI run on `691f4f7` (`suite`, `bench-ab`,
    fallback. The negatives are kept too: int8 KV is numpy-only with no
    speed claim, BPE encode is pure Python (~17.7 kB/s), and the 1M-param
    bench is 12 steps - a speed smoke, not a quality claim.
+7. **The xeno family is a transfer kit, not a runner.** No repo of the
+   family executes a real pretrained model without llama.cpp or PyTorch, so
+   there is nothing to port for a model runner - but the small exact
+   machinery transfers: a bf16 activation path that works on plain AVX2,
+   envelope sampling over mmap, Kulisch exactness in C, integer decision
+   certificates, and a lossless GGUF sidecar (ratio 0.854, sha256-exact
+   rebuild on CI).
 
 ## What was NOT done (and why)
 
