@@ -30,6 +30,35 @@ def test_bpe_deterministic_and_save_load(tmp_path):
     assert c.decode(c.encode(text)).decode() == text
 
 
+def test_bpe_heap_encode_equals_naive_scan():
+    """The heap encode must apply exactly the same merges as the reference
+    O(n^2) scan: lowest rank first, leftmost on ties."""
+    def naive(tok, data):
+        ids = list(data)
+        while len(ids) > 1:
+            best, at = None, -1
+            for i in range(len(ids) - 1):
+                r = tok.ranks.get((ids[i], ids[i + 1]))
+                if r is not None and (best is None or r < best):
+                    best, at = r, i
+            if best is None:
+                break
+            ids[at:at + 2] = [256 + best]
+        return ids
+
+    text = (b"SpearVM is a small numerical runtime in C and Python. "
+            b"the quick brown fox jumps over the lazy dog " * 6)
+    tok = ByteBPE.train(text, vocab_size=320)
+    rng = np.random.default_rng(0)
+    samples = [text, text[:500], bytes(rng.integers(0, 256, 400, dtype=np.uint8)),
+               b"aaaaaaaaaaaaaaaaaaaaaaaa", bytes(range(256))]
+    for s in samples:
+        assert tok.encode(s) == naive(tok, s), s[:20]
+    # empty / single-byte / merge-free edge cases
+    assert tok.encode(b"") == [] and tok.encode(b"\x00") == [0]
+    assert ByteBPE().encode(b"abc") == [97, 98, 99]
+
+
 def test_bpe_ids_train_minigpt():
     from spur_math.transformer import Adam, MiniGPT, train_step
     text = b"the quick brown fox jumps over the lazy dog " * 4

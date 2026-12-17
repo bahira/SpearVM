@@ -1,0 +1,118 @@
+"""xeno .xnt (XNT1) interop: roundtrip, raw-only policy, corruption, and -
+when the xeno repo is present - a cross-check with xeno's own reader."""
+import os
+
+import numpy as np
+import pytest
+
+from spur_math.xnt import load_xnt, save_xnt
+
+XENO = os.environ.get("XENO_REPO", r"C:\Users\Yuri\Documents\XENO-2765")
+
+
+def test_xnt_roundtrip(tmp_path):
+    rng = np.random.default_rng(0)
+    arrays = {"w": rng.standard_normal((4, 5)).astype(np.float32),
+              "b": np.arange(7, dtype=np.int64),
+              "flag": np.array([True, False]),
+              "empty": np.zeros((0, 3), np.float32)}
+    p = tmp_path / "s.xnt"
+    save_xnt(p, arrays, shard="model-00001")
+    for mmap in (True, False):
+        got, shard = load_xnt(p, mmap=mmap, verify=True)
+        assert shard == "model-00001"
+        for k, v in arrays.items():
+            assert got[k].dtype == v.dtype and got[k].shape == v.shape
+            np.testing.assert_array_equal(np.asarray(got[k]), v)
+    assert isinstance(load_xnt(p)[0]["w"], np.memmap)
+
+    # the layout is exactly magic | u32 hlen | JSON | body
+    raw = p.read_bytes()
+    assert raw[:4] == b"XNT1"
+    import json
+    import struct
+    (hlen,) = struct.unpack("<I", raw[4:8])
+    h = json.loads(raw[8:8 + hlen])
+    assert h["shard"] == "model-00001"
+    assert [e["name"] for e in h["entries"]] == list(arrays)
+    assert h["entries"][0]["method"] == "raw"
+
+
+def test_xnt_refuses_bad_magic_method_and_truncation(tmp_path):
+    p = tmp_path / "a.xnt"
+    save_xnt(p, {"w": np.ones((2, 3), np.float32)})
+    raw = p.read_bytes()
+
+    q = tmp_path / "bad.xnt"
+    q.write_bytes(b"XNT2" + raw[4:])
+    with pytest.raises(ValueError, match="invalid magic"):
+        load_xnt(q)
+
+    q2 = tmp_path / "trunc.xnt"
+    q2.write_bytes(raw[:-4])
+    with pytest.raises(ValueError, match="truncated"):
+        load_xnt(q2)
+
+    # an entry with xeno's compressed method is refused by name, not misread
+    import json
+    import struct
+    (hlen,) = struct.unpack("<I", raw[4:8])
+    h = json.loads(raw[8:8 + hlen])
+    h["entries"][0]["method"] = "bf16"
+    hdr = json.dumps(h).encode()
+    q3 = tmp_path / "bf16.xnt"
+    q3.write_bytes(b"XNT1" + struct.pack("<I", len(hdr)) + hdr + raw[8 + hlen:])
+    with pytest.raises(ValueError, match="bf16"):
+        load_xnt(q3)
+
+
+def test_xnt_sha256_matches_xeno_digest(tmp_path):
+    """xeno's tensor_digest = sha256 of the tensor bytes; our header must
+    match it byte for byte."""
+    import hashlib
+    a = np.arange(24, dtype=np.float32).reshape(4, 6)
+    p = tmp_path / "d.xnt"
+    save_xnt(p, {"a": a})
+    import json
+    import struct
+    raw = p.read_bytes()
+    (hlen,) = struct.unpack("<I", raw[4:8])
+    e = json.loads(raw[8:8 + hlen])["entries"][0]
+    assert e["sha256"] == hashlib.sha256(a.tobytes()).hexdigest()
+    assert e["raw_len"] == e["stored_len"] == e["data_len"] == a.nbytes
+
+
+@pytest.mark.skipif(not os.path.isdir(XENO), reason="xeno repo not present")
+def test_xnt_read_by_xeno_reader(tmp_path):
+    """Cross-check: xeno's own qwen4_xnt reader opens our shard."""
+    torch = pytest.importorskip("torch")
+    import sys
+    sys.path.insert(0, XENO)
+    try:
+        import qwen4_xnt as qx
+    finally:
+        sys.path.remove(XENO)
+    rng = np.random.default_rng(1)
+    arrays = {"w": rng.standard_normal((3, 4)).astype(np.float32),
+              "b": np.arange(5, dtype=np.int64)}
+    p = tmp_path / "x.xnt"
+    save_xnt(p, arrays, shard="s0")
+    fp, mm, mv, entries, body = qx._open_shard(p)
+    try:
+        assert [e["name"] for e in entries] == ["w", "b"]
+        for e in entries:
+            lo = body + e["offset"]
+            view = mv[lo:lo + e["stored_len"]]
+            got = np.frombuffer(view, dtype=np.float32 if e["dtype"] == "float32"
+                                else np.int64).reshape(e["shape"])
+            np.testing.assert_array_equal(got, arrays[e["name"]])
+        # and xeno's streaming reader yields the same tensors (raw path);
+        # it needs xeno_py's native module, so only when that is installed
+        try:
+            import xeno_py  # noqa: F401
+        except ImportError:
+            pytest.skip("xeno_py not installed: streaming reader not exercised")
+        names = [n for n, _ in qx.iter_xnt_tensors(p)]
+        assert names == ["w", "b"]
+    finally:
+        qx._close_mmap(mv, mm, fp)
