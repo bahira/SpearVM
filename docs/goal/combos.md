@@ -62,41 +62,55 @@ expensive target (longer ctx, where one target pass is worth more).
 Ingredients: MiniMax's hybrid lesson, C2, MiniGPT training loop.
 Novelty: low-medium (MiniMax did it at scale); the honest local question was
 whether the quality cost reproduces on a 0.1M-param char LM - it does.
-Feasibility: `attn="linear"` is a MiniGPT option (forward, exact backward,
-checkpoint, generate); the 7:1 *hybrid* itself needs a multi-layer stack
-that MiniGPT does not have yet.
-Verification: `test_gradcheck_f64[linear]` passes at the same 1e-6 threshold
-as softmax; `bench_hybrid.py` on the ubuntu CI runner, same corpus / batch
+Feasibility: `attn` is a per-layer pattern now (`"ls"`, `"llllllls"`...), so
+the 7:1 *hybrid layout* is expressible; the 8-layer 7:1 itself is beyond the
+bench budget.
+Verification: `test_gradcheck_f64[ls]` passes at the same threshold as
+softmax; `bench_hybrid.py` on the ubuntu CI runner, same corpus / batch
 order / 120 steps / 2 seeds: mean final loss **softmax 2.8056 vs linear
-3.6037** - the linear block loses ~0.8 nats at short context, exactly the
-MiniMax "pure linear degrades short-T quality" wall. Forward speed at T=512
-(B=2, whole block): softmax 13.1 ms vs linear 14.8 ms - at this size the
-GEMMs dominate and the prefix-scan implementation (which materializes the
-outer-product tensor) does not pay yet; the isolated attention bench shows
-where it does (C2, 26.8x at T=2048). Honest conclusion: linear attention is
-a long-context tool, and a hybrid layout (or a fused scan kernel) is the
-documented upgrade path.
+3.6037** (1 layer) and, 2 layers, **ss 2.7979 vs ls 3.5931 vs ll 3.6873** -
+one softmax layer out of two does NOT recover softmax quality, the linear
+wall dominates even at 50%. Forward at T=512 (B=2, 2 layers, local laptop -
+relative only): ss 565 / ls 393 / ll 178 ms, the linear layer ~3x cheaper.
+Honest conclusion: linear attention is a long-context tool, and the hybrid
+ratio that recovers quality is higher than 1:1 - a documented upgrade path.
 
-## C5. PHOTON-lite hierarchy on MiniGPT
+## C5. PHOTON-lite: bounded local attention  [DONE, measured - the decoder primitive]
 
-Ingredients: PHOTON (chunk encoder, bounded local decoder, three losses),
-C1 (the offset-mask attention is already the bounded-window primitive).
-Novelty: medium - the paper is recent; a minimal 2-level version with the
-three losses on a char LM would be the first small-scale reproduction here.
-Feasibility: structural but small at 2 levels (chunk = 4): encoder over
-chunks, local decoder with window R + C - 1, recursive reconstruction loss.
-Verification: KV memory ratio and throughput vs the flat MiniGPT, plus the
-perplexity delta (the paper's own trade-off: big memory win, real quality
-cost).
+Ingredients: PHOTON (bounded local decoder, window R + C - 1), C1.
+Novelty: low as a mask; the measured memory/quality trade-off on a char LM
+is the value.
+Feasibility: `window=W` is a MiniGPT option - the causal mask also drops
+keys older than W, with the absolute position offset tracked through a
+truncated KV cache (`start`), so the bounded cache stays bit-exact vs a full
+forward while positions fit in ctx.
+Verification: gradcheck f64 with window=3; window=1 makes attention the
+identity on v (out == v, probs == I); the truncated cache equals the full
+forward at 1e-12 while staying at `window` entries; `bench_photon.py`:
+quality full 2.8056 vs window 8 2.7514 (2 seeds - locality costs nothing at
+short context), decode at ctx 256 with window 32: 64 tokens in 398 ms
+cached vs 518 ms recompute (local), cache bound 8x smaller.
+Not implemented (scope): the chunk encoder, the context converter and the
+recursive-reconstruction / next-context losses - the full PHOTON hierarchy.
+Once the context window slides the cache is dropped: learned absolute
+position embeddings go stale (same root cause as C1; fixed by RoPE).
 
-## C6. MLA-style latent KV cache
+## C6. MLA-style latent KV cache  [DONE, measured]
 
 Ingredients: DeepSeek MLA, C1.
 Novelty: low as described, but a *measured* latent-cache ratio vs quality
 on CPU is a useful data point.
-Feasibility: down/up projections around the existing cache; the kernel work
-is a small GEMM.
-Verification: cache bytes vs logits error at several ranks, decode speed.
+Feasibility: `kv_rank=r` in MiniGPT - the cache stores k.Dk and v.Dv (2r
+values per position instead of 2.dh) and the up-projections are absorbed
+into the query (q.Dk) and the output ((p.c_v).Dv^T), so the score cost is
+T.r too.
+Verification: f64 at r = dh with orthonormal D: max logit diff 3.3e-15 vs
+the full cache (exact). Rank curve (f32, untrained random bases): r=dh
+1.2e-6, dh/2 2.7, dh/4 3.9 - below full rank random projections are
+destructive (a trained MLA learns them, absorbed into Wk/Wv/Wo), so the
+cache win (dh/r: 1x / 2x / 4x / 8x smaller) costs quality until trained.
+Decode 128 tokens at ctx 64 (local): 302 ms full vs 557 ms latent - no CPU
+speed win at this size, the extra kernel calls dominate the FLOP saving.
 
 ## C7. Exact exponent-bucket accumulation as a deterministic reduction  [DONE]
 
@@ -111,16 +125,21 @@ order while naive gives 1.0 or 0.0; 50 permutations agree with fsum;
 Freivalds accepts a true product and catches a 1-entry corruption; the audit
 scores O(1) on a correct product and >1e6 on a corrupted entry.
 
-## C8. Bernstein certificate for the shipped GELU kernel
+## C8. Bernstein certificate for the shipped GELU kernel  [DONE, measured]
 
-Ingredients: kernel-forge K1+K3+K5+K6, SpearVM's `gelu_erf` (currently its
-error is estimated by sampling, not proved).
+Ingredients: kernel-forge K1+K3+K5+K6, SpearVM's `gelu_erf` (its error was
+estimated by sampling, not proved).
 Novelty: high for this repo - it turns "approximation with sampled error"
 into "rigorous sup-norm bound" for a kernel that actually ships.
-Feasibility: needs the exact-rational interval library first (K5 is ~100
-lines); the Bernstein hull itself is small.
-Verification: certified bound must dominate the measured max error on a
-dense grid, and a test asserts tight < loose/10 as in kernel-forge.
+Feasibility: `spur_math/certify.py` - exact rational intervals (`Iv`), the
+erf series enclosure with an alternating tail bound, the Bernstein hull and
+the certificate of the shipped erf rational (`certify_erf_rational`).
+Verification: certified sup |erf - xP(x^2)/Q(x^2)| over [0, 3.5] =
+**1.472e-4** vs the measured max **2.337e-5** on a 400k-point grid: the
+certificate dominates and is 6.3x loose. Plain interval subdivision gives
+**7.711e5** - 10 orders of magnitude worse (the dependency problem, exactly
+as kernel-forge measured: 2.7e-10 vs 5.9e-1). `tests/test_certify.py`
+asserts bound >= measured, bound < 100x measured and loose > 1e5 x bound.
 
 ## Top picks for this run
 

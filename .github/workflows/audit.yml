@@ -78,3 +78,11 @@ jobs:
       - name: Linear vs softmax quality + speed bench
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_hybrid.py
+
+      - name: MLA latent cache bench (exactness, rank curve, decode)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_mla.py
+
+      - name: PHOTON-lite window bench (quality, bounded decode)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_photon.py

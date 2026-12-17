@@ -37,13 +37,21 @@ combinations - measured, not asserted.
     0.59x/0.44x/0.29x (K=2/4/8) - a measured NEGATIVE speed result, the
     machinery is exact but the draft is too weak - branch
     `audit/combo-specdecode`.
-- M2 in progress: `mapping.md` written for DeepSeek/MiniMax/Photon +
-  kernel-forge + speararchitecture + xeno; superspear rows pending.
-- M4 extended (5 measured prototypes, all CI-verified): the 3 above plus
+- M2 done: `mapping.md` covers all 7 sources - every technique mapped to a
+  SpearVM brick (has/partial/missing) with the file.
+- M4 extended (8 measured prototypes, all CI-verified): the 3 above plus
   - exact accumulation + Freivalds audit (`spur_math/exact.py`, C7):
     order-free exact sums, P^-rounds false accept, exact matmul audit -
     branch `audit/combo-exact-attn`.
   - linear attention as a MiniGPT option (C4): gradchecked at 1e-6, but the
     quality A/B on CI shows the published wall - softmax 2.8056 vs linear
-    3.6037 mean loss (2 seeds, 120 steps), and no forward win at T=512
-    (13.1 vs 14.8 ms) - same branch.
+    3.6037 mean loss (2 seeds, 120 steps) - same branch.
+  - multi-layer stack with per-layer attention patterns (C4 full): 2 layers,
+    ss 2.7979 vs ls 3.5931 vs ll 3.6873 - one softmax out of two does not
+    recover the quality; the 7:1 pattern is expressible.
+  - MLA latent KV cache (C6): exact at full rank in f64 (3.3e-15), absorbed
+    projections, rank curve + cache bytes measured.
+  - PHOTON-lite bounded window (C5): exact truncated cache, quality parity
+    at short context, 8x cache bound.
+  - Bernstein certificate of the shipped erf rational (C8): proved
+    1.472e-4 vs measured 2.337e-5; plain subdivision 7.7e5.

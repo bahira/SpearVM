@@ -1,8 +1,13 @@
-"""Linear vs softmax attention in the same MiniGPT block.
+"""Linear vs softmax attention in the same MiniGPT stack.
 
-Quality: identical corpus, seed, batch order and step count - the only
-difference is the attention. Two seeds, mean loss. Speed: one forward at a
-long context. Run on CI for stable timings.
+Quality: identical corpus, seed, batch order, step count and parameter count -
+the only difference is the per-layer attention pattern ("s" = softmax,
+"l" = linear). Two seeds, mean final loss. Speed: one forward at a long
+context. Run on CI for stable timings.
+
+The 7:1 hybrid at 8 layers is the MiniMax layout but beyond this bench's
+budget; the 2-layer patterns answer the same question at the smallest scale:
+does mixing linear and softmax recover the softmax quality?
 """
 import glob
 import os
@@ -15,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from spur_math.transformer import Adam, MiniGPT, train_step  # noqa: E402
 
 CTX, D, HEADS, HIDDEN = 24, 64, 4, 128
+PATTERNS = ("ss", "ls", "ll")
 
 
 def load_text(root):
@@ -42,29 +48,29 @@ X, y = windows(data, CTX)
 print(f"corpus {len(text)} chars, vocab {len(chars)}, ctx {CTX}")
 
 STEPS, BATCH = 120, 32
-for attn in ("softmax", "linear"):
+for pat in PATTERNS:
     losses = []
     for seed in (0, 1):
         m = MiniGPT(vocab=len(chars), ctx=CTX, d=D, heads=HEADS, hidden=HIDDEN,
-                    seed=seed, attn=attn)
+                    seed=seed, attn=pat)
         opt = Adam(m, lr=3e-3)
-        rng = np.random.default_rng(0)          # same data order for both
+        rng = np.random.default_rng(0)          # same data order for all
         for _ in range(STEPS):
             sel = rng.integers(0, len(X), BATCH)
             loss = train_step(m, opt, X[sel], y[sel])
         losses.append(loss)
-    print(f"{attn:8s} final loss over {STEPS} steps: "
+    print(f"{pat:4s} final loss over {STEPS} steps: "
           f"{losses[0]:.4f} / {losses[1]:.4f} (seeds 0/1), mean {np.mean(losses):.4f}")
 
 # speed: one forward at a long context (train mode, no cache)
 T = 512
-for attn in ("softmax", "linear"):
+for pat in PATTERNS:
     m = MiniGPT(vocab=len(chars), ctx=T, d=D, heads=HEADS, hidden=HIDDEN,
-                seed=0, attn=attn)
+                seed=0, attn=pat)
     idx = np.random.default_rng(0).integers(0, len(chars), (2, T))
     m._forward(idx)                            # warm-up
     t0 = time.perf_counter()
     for _ in range(2):
         m._forward(idx)
     dt = (time.perf_counter() - t0) / 2
-    print(f"{attn:8s} forward B=2 T={T}: {dt * 1e3:.1f} ms")
+    print(f"{pat:4s} forward B=2 T={T}: {dt * 1e3:.1f} ms")

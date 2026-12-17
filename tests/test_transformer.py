@@ -7,13 +7,8 @@ import spur_math as sm
 from spur_math.transformer import Adam, MiniGPT, train_step
 
 
-@pytest.mark.parametrize("attn", ["softmax", "linear"])
-def test_gradcheck_f64(attn):
+def _fd_gradcheck(m, idx, y):
     rng = np.random.default_rng(0)
-    m = MiniGPT(vocab=7, ctx=5, d=6, heads=2, hidden=9, seed=1, dtype=np.float64,
-                attn=attn)
-    idx = rng.integers(0, 7, (3, 5))
-    y = rng.integers(0, 7, (3, 5))
     _, g = m.loss_and_grads(idx, y)
     eps = 1e-6
     for name, P in m.params.items():
@@ -26,7 +21,58 @@ def test_gradcheck_f64(attn):
             lm = m.loss_and_grads(idx, y)[0]
             flat[i] = old
             num = (lp - lm) / (2 * eps)
-            assert abs(num - gflat[i]) < 1e-6, (name, int(i), num, gflat[i])
+            # relative tolerance: the FD truncation error scales with |g|
+            assert abs(num - gflat[i]) < 1e-6 * max(1.0, abs(gflat[i])), \
+                (name, int(i), num, gflat[i])
+
+
+@pytest.mark.parametrize("attn", ["softmax", "linear", "ls"])
+def test_gradcheck_f64(attn):
+    rng = np.random.default_rng(0)
+    m = MiniGPT(vocab=7, ctx=5, d=6, heads=2, hidden=9, seed=1, dtype=np.float64,
+                attn=attn)
+    _fd_gradcheck(m, rng.integers(0, 7, (3, 5)), rng.integers(0, 7, (3, 5)))
+
+
+def test_gradcheck_f64_windowed():
+    rng = np.random.default_rng(0)
+    m = MiniGPT(vocab=7, ctx=6, d=6, heads=2, hidden=9, seed=1, dtype=np.float64,
+                window=3)
+    _fd_gradcheck(m, rng.integers(0, 7, (2, 6)), rng.integers(0, 7, (2, 6)))
+
+
+def test_window_one_attends_only_to_itself():
+    rng = np.random.default_rng(1)
+    m = MiniGPT(vocab=9, ctx=6, d=8, heads=2, hidden=12, seed=0,
+                dtype=np.float64, window=1)
+    k = rng.standard_normal((2, 6, 2, 4))
+    v = rng.standard_normal((2, 6, 2, 4))
+    q = rng.standard_normal((2, 6, 2, 4))
+    out, probs = m._attn(q, k, v, window=1)
+    # every position sees only itself: out == v, probs == identity
+    np.testing.assert_allclose(out, v, atol=1e-12)
+    np.testing.assert_allclose(probs, np.broadcast_to(np.eye(6), probs.shape),
+                               atol=1e-12)
+
+
+def test_windowed_kv_cache_matches_full_recompute():
+    """The truncated cache tracks absolute positions: decoding one token at a
+    time with a bounded cache equals a full forward, while the cache stays at
+    `window` entries. (After the context window slides, cached keys carry
+    stale absolute position embeddings and the cache is dropped - C1's
+    limitation, fixed by RoPE, not here.)"""
+    rng = np.random.default_rng(2)
+    m = MiniGPT(vocab=9, ctx=8, d=8, heads=2, hidden=12, seed=3,
+                dtype=np.float64, window=4)
+    seq = rng.integers(0, 9, 8)
+    kv = [{"pos": 0, "k": None, "v": None, "start": 0}]
+    logits = m._forward(seq[None, :4], kv=kv)[0]
+    for t in range(4, 8):
+        logits = m._forward(seq[None, t:t + 1], kv=kv)[0]
+        full = m._forward(seq[None, :t + 1])[0][-1]
+        np.testing.assert_allclose(logits[-1], full, atol=1e-12)
+    assert kv[0]["k"].shape[1] == 4                    # the cache is bounded
+    assert kv[0]["start"] == 4
 
 
 def test_kv_cache_matches_full_recompute():
@@ -39,6 +85,60 @@ def test_kv_cache_matches_full_recompute():
     inc = np.concatenate([m._forward(idx[:, t:t + 1], kv=kv)[0] for t in range(8)], 0)
     np.testing.assert_allclose(full, inc, atol=1e-12)
     assert kv["pos"] == 8
+
+
+def test_kv_cache_matches_full_recompute_two_layers():
+    """One cache per layer: the stack must also reproduce the full forward."""
+    rng = np.random.default_rng(0)
+    m = MiniGPT(vocab=9, ctx=6, d=8, heads=2, hidden=12, seed=2,
+                dtype=np.float64, attn="ss")
+    idx = rng.integers(0, 9, (1, 6))
+    full = m._forward(idx)[0]
+    kv = [{"pos": 0, "k": None, "v": None} for _ in range(2)]
+    inc = np.concatenate([m._forward(idx[:, t:t + 1], kv=kv)[0] for t in range(6)], 0)
+    np.testing.assert_allclose(full, inc, atol=1e-12)
+    assert [c["pos"] for c in kv] == [6, 6]
+
+
+def test_mla_latent_cache_exact_at_full_rank_and_lossy_below():
+    """The latent cache (absorbed projections) is exact at kv_rank == dh with
+    orthogonal bases; below it is a documented lossy compression."""
+    rng = np.random.default_rng(0)
+    idx = rng.integers(0, 9, (2, 8))
+
+    def run(m):
+        kv = {"pos": 0, "k": None, "v": None}
+        return np.stack([m._forward(idx[:, t:t + 1], kv=kv)[0] for t in range(8)], 1)
+
+    base = MiniGPT(vocab=9, ctx=8, d=8, heads=2, hidden=12, seed=3,
+                   dtype=np.float64)
+    full = run(base)
+    exact = MiniGPT(vocab=9, ctx=8, d=8, heads=2, hidden=12, seed=3,
+                    dtype=np.float64, kv_rank=4)          # dh = 4
+    exact.params = {k: v.copy() for k, v in base.params.items()}
+    np.testing.assert_allclose(run(exact), full, atol=1e-12)
+
+    lossy = MiniGPT(vocab=9, ctx=8, d=8, heads=2, hidden=12, seed=3,
+                    dtype=np.float64, kv_rank=1)
+    lossy.params = {k: v.copy() for k, v in base.params.items()}
+    assert np.abs(run(lossy) - full).max() > 1e-3
+
+
+def test_mla_checkpoint_roundtrip():
+    m = MiniGPT(vocab=9, ctx=6, d=8, heads=2, hidden=12, seed=5, kv_rank=2)
+    m.chars = list("abcdefghi")
+    import tempfile, os
+    path = os.path.join(tempfile.mkdtemp(), "mla.npz")
+    m.save(path)
+    m2 = MiniGPT.load(path)
+    assert m2.kv_rank == 2
+    np.testing.assert_array_equal(m.Dk, m2.Dk)
+    np.testing.assert_array_equal(m.Dv, m2.Dv)
+    idx = np.zeros((1, 4), np.int64)
+    kv = {"pos": 0, "k": None, "v": None}
+    np.testing.assert_allclose(m._forward(idx, kv=kv)[0],
+                               m2._forward(idx, kv={"pos": 0, "k": None, "v": None})[0],
+                               atol=1e-6)
 
 
 def test_kernels_match_numpy():

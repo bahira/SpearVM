@@ -29,7 +29,7 @@ not re-derived here; numbers marked *(computed)* were counted by me from the fil
   `spear-rs/src/ir.rs` (`op_cost`). A knob `setTranscendentalCost(1)` switches to a "GPU mode" where SFU
   ops are treated as free.
 - **Transferable to SpearVM?** Yes. A cheap op-cost table inside the search objective is directly reusable
-  for any kernel-fitting search; it is ~20 lines and needs no infrastructure.
+  for any kernel-fitting search; it is a small table that needs no infrastructure.
 
 ### 1.2 Parsimony pressure annealed over the budget
 - **Mechanism:** selection fitness is `metric × (1 + p·min(80,size))` (min tasks) where
@@ -136,7 +136,7 @@ not re-derived here; numbers marked *(computed)* were counted by me from the fil
 - **Transferable to SpearVM?** Yes. A second, cheaper operating point per kernel with a validation gate is
   directly useful for any kernel library.
 
-### 2.2 Fast-slot production pipeline (four independent mechanisms)
+### 2.2 Fast-slot production pipeline (five independent mechanisms)
 1. **Cost-sorted archive during search** (`loop.ts`, above).
 2. **Git-archaeology backfill:** `scripts/backfill-fast.ts` replays every historical `spear-hall-of-fame.json`
    revision (`git rev-list` + `git show`), re-scores each old champion against *current* task data, and keeps
@@ -245,6 +245,7 @@ not re-derived here; numbers marked *(computed)* were counted by me from the fil
   1e-3, 1e-4, 1e-5, 1e-6`); regression tasks use noise-floor multiples; KV uses oracle-gap closure. Level ≥ 2
   is the minimum for a fast slot; R² ≥ 0.98 is the alternate deployment grade.
 - **Where:** `src/lib/spear/tasks/factories.ts`, `src/lib/spear/tasks/shared.ts` (`buildKvTask` milestones).
+- **Transferable to SpearVM?** Yes. A milestone ladder tied to the achievable floor rather than absolute MSE is a portable certification grade; keeping the threshold definitions in the task definition (not in the ledger) means the ledger only stores the achieved level.
 
 ### 4.3 Self-audit: recompute everything from the AST, trust nothing stored
 - **Mechanism:** `scripts/audit-champions.ts` re-derives metric, level, formula text, cost, speedup, holdout,
@@ -262,8 +263,8 @@ not re-derived here; numbers marked *(computed)* were counted by me from the fil
 ### 4.4 Provenance classification (recovery vs discovery)
 - **Mechanism:** a champion textually equal to the seeded reference law is `recovered-seed`; one exact where
   the law is also exact is `rewrite-of-law`; otherwise `search`. The repo states: "15 of the 16 exact
-  'search' champions were exactly this (gelu, legendre_p2, cosh_curve…)". `scripts/gen-kernels-package.ts`
-  notes the package ships 89 of 90 kernels.
+  'search' champions were exactly this (gelu, legendre_p2, cosh_curve…)". The CI workflow comment
+  (`.github/workflows/ci.yml`) notes the package once shipped "89 of 90 kernels".
 - **Where:** `scripts/audit-champions.ts` (provenance block), `REPORTS/champion-audit.md`.
 - **Transferable to SpearVM?** Yes. Seeding the reference law is legitimate, but calling recovery a discovery is not.
 
