@@ -78,28 +78,58 @@ def _parse(path):
     return h, base
 
 
-def load_xnt(path, mmap=True, verify=False):
+def _default_bf16_decoder():
+    """xeno_py's v7 codec, whether run from the xeno repo or pip-installed."""
+    try:
+        try:
+            from xeno_py.xeno_py import v7      # repo layout: xeno_py/xeno_py/
+        except ImportError:
+            from xeno_py import v7             # installed wheel
+    except ImportError:
+        return None
+    return lambda payload, offsets, n: v7.decompress_bf16(payload, offsets, n)
+
+
+def load_xnt(path, mmap=True, verify=False, bf16_decoder=None):
     """Read an XNT1 shard -> (arrays dict, shard name). With mmap the arrays
     are np.memmap views of the file; with verify each entry's sha256 is
-    checked against the header."""
+    checked against the header. ``bf16`` entries are decoded with
+    xeno_py's codec when it is installed, or with ``bf16_decoder(payload,
+    offsets, n) -> uint16`` if given; otherwise they are refused by name."""
     h, base = _parse(path)
     arrays = {}
     for e in h["entries"]:
-        if e["method"] != "raw":
+        lo = base + e["offset"]
+        if e["method"] == "bf16":
+            dec = bf16_decoder or _default_bf16_decoder()
+            if dec is None:
+                raise ValueError(
+                    f"{path}: entry {e['name']!r} uses .xnt method 'bf16'; "
+                    "install xeno_py or pass bf16_decoder=")
+            with open(path, "rb") as f:
+                f.seek(lo)
+                blob = f.read(e["stored_len"])
+            bits = dec(blob[:e["payload_len"]], blob[e["payload_len"]:], e["n"])
+            arrays[e["name"]] = np.asarray(bits, np.uint16).reshape(e["shape"])
+        elif e["method"] != "raw":
             raise ValueError(
                 f"{path}: entry {e['name']!r} uses .xnt method {e['method']!r}; "
-                "SpearVM reads only 'raw' entries (bf16 needs xeno_py's codec)")
-        dtype, shape = _NP[e["dtype"]], tuple(e["shape"])
-        if int(np.prod(shape)) == 0:
-            arrays[e["name"]] = np.empty(shape, dtype)
-        elif mmap:
-            arrays[e["name"]] = np.memmap(path, dtype=dtype, mode="r",
-                                         offset=base + e["offset"], shape=shape)
+                "SpearVM reads 'raw' and 'bf16' entries")
         else:
-            with open(path, "rb") as f:
-                f.seek(base + e["offset"])
-                arrays[e["name"]] = np.frombuffer(
-                    f.read(e["stored_len"]), dtype=dtype).reshape(shape).copy()
-        if verify and _digest(arrays[e["name"]]) != e["sha256"]:
-            raise ValueError(f"{path}: sha256 mismatch on {e['name']!r}")
+            dtype, shape = _NP[e["dtype"]], tuple(e["shape"])
+            if int(np.prod(shape)) == 0:
+                arrays[e["name"]] = np.empty(shape, dtype)
+            elif mmap:
+                arrays[e["name"]] = np.memmap(path, dtype=dtype, mode="r",
+                                             offset=lo, shape=shape)
+            else:
+                with open(path, "rb") as f:
+                    f.seek(lo)
+                    arrays[e["name"]] = np.frombuffer(
+                        f.read(e["stored_len"]), dtype=dtype).reshape(shape).copy()
+        if verify:
+            if e["method"] != "raw":
+                continue    # the header digest is over the raw tensor bytes
+            if _digest(arrays[e["name"]]) != e["sha256"]:
+                raise ValueError(f"{path}: sha256 mismatch on {e['name']!r}")
     return arrays, h.get("shard", "")

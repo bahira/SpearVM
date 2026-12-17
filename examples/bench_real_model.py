@@ -36,6 +36,14 @@ def run_llama(cli, model):
     return text, (float(m[-1]) if m else _N / dt), p.returncode
 
 
+def _gen_tail(text):
+    """Only the continuation after the prompt: the banner (model path, build)
+    differs by construction between the original and the rebuilt file."""
+    i = text.rfind(_PROMPT)
+    tail = text[i + len(_PROMPT):] if i >= 0 else text
+    return "\n".join(l for l in tail.splitlines() if not _NOISE.search(l))
+
+
 gguf = sys.argv[1]
 cli = sys.argv[2] if len(sys.argv) > 2 else None
 st = pack(gguf)
@@ -51,11 +59,12 @@ with tempfile.TemporaryDirectory() as d:
     if cli:
         t0, s0, rc0 = run_llama(cli, gguf)
         t1, s1, rc1 = run_llama(cli, rebuilt)
-        print(f"llama-cli exit {rc0}/{rc1}  identical text: {t0 == t1}")
-        if t0 != t1:
+        g0, g1 = _gen_tail(t0), _gen_tail(t1)
+        print(f"llama-cli exit {rc0}/{rc1}  identical text: {g0 == g1}")
+        if g0 != g1:
             import difflib
-            print("\n".join(difflib.unified_diff(t0.splitlines(), t1.splitlines(),
+            print("\n".join(difflib.unified_diff(g0.splitlines(), g1.splitlines(),
                                                 "original", "rebuilt", lineterm="")))
-        assert t0 == t1, "the rebuilt GGUF does not generate like the original"
+        assert g0 == g1, "the rebuilt GGUF does not generate like the original"
         print(f"tokens/s: original {s0:.2f}  rebuilt {s1:.2f}  ({_N} tokens)")
-        print(f"generated tail: {t0.strip()[-90:]!r}")
+        print(f"generated tail: {g0.strip()[-90:]!r}")
