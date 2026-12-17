@@ -152,7 +152,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 | `.xnt` interop | [`spur_math/xnt.py`](spur_math/xnt.py) | read/write xeno's XNT1 shard container (raw entries, zero-copy mmap) |
 | GGUF | [`spur_math/gguf.py`](spur_math/gguf.py), [`spur_math/gguf_sidecar.py`](spur_math/gguf_sidecar.py) | mmap tensor-table reader (F32/F16/BF16), lossless sidecar pack/unpack with sha256 rebuild |
 | Sampling | [`spur_math/sampling.py`](spur_math/sampling.py) | exact lazy categorical sampler from bounded integer weights (envelope + squeeze) |
-| Decision certificates | [`spur_math/margins.py`](spur_math/margins.py) | exact integer margin table, re-checkable `verify()`, box certification |
+| Decision certificates | [`spur_math/margins.py`](spur_math/margins.py) | exact integer margin table, re-checkable `verify()`, box certification, adaptive acquisition (`acquire`) |
 | BF16 codec | [`spur_math/bf16_codec.py`](spur_math/bf16_codec.py) | lossless Top7-3Bit (exponent LUT + escape stream), raw fallback |
 | Quality gates | [`spur_math/quality.py`](spur_math/quality.py) | weight-swap PPL gate, magnitude-decile error, killed weights, cosine |
 | Linear attention | [`spur_math/linear_attn.py`](spur_math/linear_attn.py) | O(N) prefix-scan operator with exact backward (numpy) + fused C scan kernel |
@@ -185,7 +185,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 - [`docs/AUDIT-F32-TRAINING.md`](docs/AUDIT-F32-TRAINING.md): f32 training precision audit.
 - [`docs/USECASES.md`](docs/USECASES.md), [`docs/BENCH_ENCODER_E2E.md`](docs/BENCH_ENCODER_E2E.md): use cases and end-to-end encoder benchmarks.
 - [`docs/CHAMPIONS_SUPERSPEAR.md`](docs/CHAMPIONS_SUPERSPEAR.md): comparison against superspear's audited kernels.
-- [`docs/goal/findings.md`](docs/goal/findings.md): the cross-ecosystem synthesis report (surveys, mapping, ranked combos, measured prototypes); [`combos.md`](docs/goal/combos.md), [`mapping.md`](docs/goal/mapping.md) and [`PLAN.md`](docs/goal/PLAN.md) are its ledger.
+- [`docs/goal/findings.md`](docs/goal/findings.md): the cross-ecosystem synthesis report (surveys, mapping, ranked combos, measured prototypes); [`combos.md`](docs/goal/combos.md), [`mapping.md`](docs/goal/mapping.md) and [`PLAN.md`](docs/goal/PLAN.md) are its ledger; the source surveys are [`survey-xeno-family.md`](docs/goal/survey-xeno-family.md), [`survey-experiments.md`](docs/goal/survey-experiments.md) and [`survey-cortex.md`](docs/goal/survey-cortex.md).
 - [`docs/README-technical-original.md`](docs/README-technical-original.md): the original technical notes.
 
 ---
