@@ -12,7 +12,11 @@ the analysis (survey -> mapping -> ranked combos): KV cache, linear
 attention, speculative decoding, exact accumulation + Freivalds, linear
 attention inside MiniGPT, the MLA latent cache, bounded local attention
 (PHOTON-lite decoder) and a Bernstein certificate of the shipped erf
-rational.
+rational. The follow-up round added RoPE (sliding-window cache), trained
+MLA bases + absorbed decode, a fused linear-attention C kernel, the
+algebraic activation family with certificates, the GELU certificate,
+orthonormal FWHT, certified BF16 tier pruning and the full PHOTON hierarchy
+(one coarse level).
 
 | Deliverable | Status | What was verified | Residual risk |
 |---|---|---|---|
@@ -31,52 +35,96 @@ rational.
 | M4 PHOTON-lite window (C5) | done (decoder primitive) | gradcheck f64, window=1 is the identity mask, truncated cache exact at 1e-12 and bounded; CI: quality full 2.8056 vs window 8 2.7514, decode at ctx 256 18.8 vs 28.2 ms | chunk encoder, converter and the two extra losses not implemented; cache dropped once the window slides (absolute positions) |
 | M4 Bernstein certificate (C8) | done | certified 1.472e-4 >= measured 2.337e-5 on [0, 3.5] (exact rational arithmetic, platform-independent); plain subdivision 7.7e5 (10 orders looser) | only [0, 3.5] certified; beyond the clamp the error is bounded analytically but not certified |
 
-## The three honest lessons
+## Follow-up round (CI run on `6befcee`)
+
+The follow-up implemented the items the first round left out or scoped out.
+All numbers below are from the ubuntu CI run 50086711276 on commit `6befcee`.
+
+| Deliverable | What was verified | Residual risk |
+|---|---|---|
+| RoPE sliding-window cache | `cached == uncached` asserted for learned and RoPE; ctx 256 / window 64 / 320 tokens / 2 layers d 128: learned cached 872.5 ms vs uncached 1682.0 ms (1.93x), RoPE cached 301.3 ms vs uncached 1974.3 ms (6.55x); RoPE cached is 2.90x faster than learned cached, which must recompute after the slide | RoPE is softmax-only and not combined with `kv_rank` (asserted in `__init__`) |
+| Trained MLA bases + absorbed decode | absorbed decode 1.56x (r=8) / 1.51x (r=4) faster than the explicit latent path (max diff 2.1e-6 / 1.9e-6), but still slower than the full cache (51.0 ms vs 55.4 / 56.7 ms); quality at rank 4 (ctx 24, 120 steps, 2 seeds): full 2.7308, latent fixed 2.8156, latent trained 2.8235 | trained bases do NOT beat fixed random bases at this budget; the latent cache is a memory win, not a CPU speed win |
+| Fused linear-attention C kernel | `spur_linear_attn_f32` matches the f64 reference to 1e-4 relative; CI: 0.09 / 0.16 / 0.30 / 0.58 / 1.14 ms at T=128..2048 = 87x / 183x / 351x / 714x / 1432x vs the numpy softmax arm (numpy linear: 1.84x..25.53x) | the softmax arm is still the numpy reference, not an AVX2 softmax kernel |
+| 4-layer hybrid ratio curve | 60 steps, 1 seed, batch 16: `ssss` 3.2468, `lsss` 3.6037, `llss` 3.6014, `llls` 3.6047, `llll` 3.6345 - one linear layer anywhere in the stack dominates the loss; forward B=2 T=512: `ssss` 87.4 ms vs `llll` 70.9 ms | coarse budget (1 seed, 60 steps); the 8-layer 7:1 layout is still not run |
+| Spec-decode retry | draft 360 steps (loss 2.7578) vs target 120 steps (2.6006); plain greedy 24.5 ms, cached greedy 15.8 ms; spec K=2/4/8: 42.9 / 56.6 / 100.7 ms = 0.57x / 0.43x / 0.24x uncached and 0.37x / 0.28x / 0.16x cached; acceptance 30.0 / 15.0 / 7.5% | still a loss: a better draft did not change the verdict; cached greedy is the baseline to beat |
+| PHOTON full hierarchy (1 coarse level) | CI: PHOTON 2.7957 vs MiniGPT 2.7857 mean loss (2 seeds, 120 steps), 140601 vs 51001 params; KV cache at T=256: 22528 vs 131072 B (5.82x smaller); forward B=2 T=512: 28.4 vs 18.6 ms | one coarse level only; reconstruction / next-context loss weights fixed at 1.0 |
+| Certified tier pruning (xeno) | 0 disagreements (10 classes x 64 dims x 2000 samples); certified fraction at k=0..7: 0 / 0 / 1.0 / 18.8 / 49.5 / 76.6 / 92.2 / 100.0% | synthetic Gaussian weights; real model weights may certify less |
+| Activation fast-slot + algebraic certificates | call floor 0.29 us (0.004 ns/elem); `gelu_erf` champion 0.963 ns/elem (Linf 2.05e-5, ALU 27); `gelu_quintic` 0.656 ns/elem, Linf 1.74e-2, ADMIT unresolvable (<3 sigma); rational gelu/silu reject (9.21 / 8.17 ns/elem, Linf 5.10e-2 / 7.53e-2); certificates: gelu rational <= 0.20082, phi rational <= 0.014237, shipped gelu_erf formula <= 3.6425e-4 inside the clamp + 1.93e-6 tail | rational activations are numpy, not C; the gate is a measured heuristic (medians, <3 sigma unresolvable) |
+| Orthonormal FWHT | self-inverse, preserves L2 norm and inner products, zero-pads to a power of two, dtype preserved | not wired into a model yet |
+
+## The honest lessons
 
 1. **The KV cache is the foundation.** Every technique surveyed (MLA,
    lightning attention, PHOTON hierarchy) attacks KV-cache memory traffic;
    SpearVM had none. The cache is bit-exact against full recompute and pays
    off increasingly with context (3x at ctx 256, growing).
 2. **Linear attention wins on pure speed, and the win is structural.** O(N)
-   against O(N^2) on the same numpy stack: already faster at T=128 (1.75x on
-   CI) and 26.8x at T=2048. The published caveat (quality degrades at short
-   T, hybrid recovers) is not contradicted by anything measured here - it
-   was not tested (that is combo C4).
+   against O(N^2) on the same numpy stack: already faster at T=128 and
+   25.5x at T=2048, and the fused C scan kernel reaches 1432x (1.14 ms).
+   The published caveat (quality degrades at short T, hybrid recovers) is
+   not contradicted by anything measured here: 1:1 did not recover it, and
+   a 4-layer curve showed one linear layer anywhere dominates the loss
+   (>= 3.60 vs 3.25 for `ssss` at 60 steps) - the hybrid ratio needed is
+   higher than 3:1.
 3. **Speculative decoding is exact but not automatically faster.** The
-   draft can never change the output (proved by the tests), yet with a weak
-   draft and a cheap CPU target the overhead dominates: 0.59x at best. A
-   negative result worth keeping: the recipe needs a good draft and an
-   expensive target, not just the algorithm.
+   draft can never change the output (proved by the tests), yet even with a
+   3x longer-trained draft and against the fair cached-greedy baseline the
+   overhead dominates: 0.37x at best (K=2). A negative result worth
+   keeping: the recipe needs a good draft and an expensive target, not just
+   the algorithm.
 4. **Mixing linear and softmax is not a free lunch either.** One softmax
-   layer out of two does not recover softmax quality (CI: 3.60 vs 2.80),
-   and the PHOTON window costs nothing at short context (2.75 vs 2.81) while
-   bounding the cache 8x. The certificate closes the loop on rigor: the
-   shipped erf rational's error is now *proved* <= 1.472e-4 (measured
-   2.337e-5), where plain interval arithmetic could only say 7.7e5.
+   layer out of two does not recover softmax quality (CI: 3.58 vs 2.75),
+   and the PHOTON window costs nothing at short context (2.72 vs 2.73)
+   while bounding the cache 8x. The full PHOTON hierarchy keeps quality
+   parity (2.7957 vs 2.7857) and cuts the cache 5.82x at T=256, at the cost
+   of a slower forward (28.4 vs 18.6 ms) and more parameters. RoPE closes
+   the stale-cache limitation: cached RoPE generation is 6.55x faster than
+   uncached and 2.90x faster than learned positions, which must recompute
+   once the window slides.
+5. **Rigor pays, and the gate is honest about noise.** The shipped erf
+   rational's error is *proved* <= 1.472e-4 (measured 2.337e-5), where
+   plain interval arithmetic could only say 7.7e5; the GELU formula is
+   certified <= 3.6425e-4 inside the clamp plus a 1.93e-6 tail. On the
+   fast-slot bench the floor is 0.004 ns/elem, `gelu_erf` is the champion
+   at 0.963 ns/elem, the quintic is within noise of it (<3 sigma: ADMIT
+   unresolvable), and the rational activations lose on both error and
+   speed. Certified BF16 tier pruning certified up to 100% of samples at
+   k=7 with zero disagreements - a proof-backed pruning rule, not a
+   threshold guess.
 
 ## What was NOT done (and why)
 
 - bf16/fp16 kernels: no avx512_bf16 hardware to verify them (repo rule:
   every number measured).
-- The full PHOTON hierarchy (chunk encoder, context converter, the
-  recursive-reconstruction and next-context losses): only the bounded local
-  decoder is implemented (C5). Its cache stays exact only while positions
-  fit in ctx - learned absolute position embeddings go stale when the
-  window slides (RoPE would fix that).
-- The 8-layer 7:1 hybrid layout (C4) and a trained MLA (C6): both are
-  expressible now (per-layer `attn` patterns, `kv_rank`) but need a longer
-  training budget than this bench; their small-scale counterparts are
-  measured.
+- The 8-layer 7:1 hybrid layout (C4): expressible (`attn` patterns) but
+  beyond the bench budget; the 4-layer curve is the small-scale stand-in.
+- A trained MLA at scale: `train_bases=True` works and is gradchecked, but
+  at the 120-step budget trained bases did not beat fixed random bases
+  (2.8235 vs 2.8156, both above full 2.7308). Real MLA training needs a
+  longer schedule.
+- Nested multi-level PHOTON hierarchy: the prototype implements one coarse
+  level (chunker, converter, local decoder, 3 losses); deeper levels and
+  the paper's throughput optimizations are not implemented.
+- Rational activations in C: they are numpy-only and already rejected by
+  the fast-slot gate (worse error, slower) - not worth a C port.
+- FWHT in a model: the orthonormal transform is tested but not wired into
+  any layer.
+- MoE and DSA sparse attention: out of scope (need a top-k kernel).
 
 ## Reproduce
 
-    python -m pytest tests/test_transformer.py tests/test_linear_attn.py tests/test_spec_decode.py tests/test_exact.py tests/test_certify.py -q
+    python -m pytest tests/test_transformer.py tests/test_linear_attn.py tests/test_spec_decode.py tests/test_exact.py tests/test_certify.py tests/test_activations.py tests/test_fwht.py tests/test_certified.py tests/test_photon.py -q
     python examples/bench_kv.py
+    python examples/bench_rope.py
+    python examples/bench_activations.py
+    python examples/bench_certified.py
     python examples/bench_linear_attn.py
     python examples/bench_spec.py
     python examples/bench_hybrid.py
     python examples/bench_mla.py
     python examples/bench_photon.py
+    python examples/bench_photon_full.py
 
 Branches: `audit/kv-cache`, `audit/combo-linear-attn`, `audit/combo-specdecode`,
 `audit/combo-exact-attn` (each stacked on the previous one; CI green on each).
+The follow-up round is on `audit/combo-exact-attn` at `6befcee`.

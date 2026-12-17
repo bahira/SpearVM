@@ -57,8 +57,9 @@ m = MiniGPT.load("lm.npz")      # checkpoint: weights + architecture + vocabular
 text = m.generate("SpearVM ", n_tokens=120, temperature=0.8)
 
 # variants: MiniGPT(..., attn="llllllls") for a 7:1 hybrid stack,
-# attn="linear", window=32 for bounded local attention, kv_rank=8 for the
-# MLA latent cache - see docs/MINI-GPT.md.
+# attn="linear", window=32 for bounded local attention, pos="rope" for a
+# sliding cache beyond ctx, kv_rank=8 for the MLA latent cache (add
+# train_bases=True to learn the bases) - see docs/MINI-GPT.md.
 ```
 
 ### 4. Build and test from source
@@ -90,16 +91,21 @@ From the technique-synthesis track ([`docs/goal/findings.md`](docs/goal/findings
 
 | Prototype | Measured result | Status |
 |---|---|---|
-| KV cache + sliding-window fallback | bit-exact vs full recompute; decode 3.08x at ctx 256 (54.1 vs 166.7 ms) | wins |
-| Linear attention O(N) + exact backward | exact vs the quadratic definition; 26.76x vs softmax at T=2048 | wins |
-| Speculative decoding (MTP-style draft) | output identical to greedy; acceptance 24.1/12.0/6.0%, speedup 0.59x/0.44x/0.29x (K=2/4/8) | loses with this draft |
+| KV cache + sliding-window fallback | bit-exact vs full recompute (logit diff 0.0); decode 1.10x / 1.26x / 1.69x / 2.86x at ctx 32/64/128/256 | wins |
+| RoPE sliding-window cache | cached == uncached asserted for learned and RoPE; at ctx 256/window 64, 320 tokens: 6.55x vs uncached, 2.90x faster than learned-position cached (which recomputes after the slide) | wins |
+| Linear attention O(N) + exact backward | exact vs the quadratic definition; 25.53x vs numpy softmax at T=2048, fused C scan kernel 1432x (1.14 ms) | wins |
+| Speculative decoding (MTP-style draft) | output identical to greedy; 360-step draft: acceptance 30.0/15.0/7.5%, speedup 0.57x/0.43x/0.24x vs uncached and 0.37x/0.28x/0.16x vs cached greedy (K=2/4/8) | loses with this draft |
 | Exact accumulation + Freivalds audit | order-free exact sums (`[1e16, 1, -1e16, 1] -> 2`), false accept `<= P^-rounds` | exact |
-| MLA-style latent KV cache | exact at full rank in f64 (4.11e-15); cache 1-8x smaller; no CPU speed win | exact, no speed win |
-| PHOTON-lite bounded window | quality parity at short context (2.7514 vs 2.8056); 8x cache bound; decode 18.8 vs 28.2 ms | wins |
-| Hybrid linear/softmax stack | 2 layers: `ss` 2.7979 vs `ls` 3.6047 vs `ll` 3.6868 mean loss | 1:1 does not recover quality |
+| MLA-style latent KV cache | exact at full rank in f64 (4.11e-15); cache 1-8x smaller; absorbed decode 1.56x/1.51x faster than the latent path (r=8/4) but still behind the full cache (51.0 vs 55.4/56.7 ms); trained bases do not beat fixed at this budget | exact, no net speed win |
+| PHOTON-lite bounded window | quality parity at short context (2.7164 vs 2.7308); 8x cache bound; decode 28.8 vs 43.2 ms | wins |
+| PHOTON full hierarchy (1 level) | loss 2.7957 vs 2.7857 MiniGPT (2 seeds); KV cache at T=256 5.82x smaller (22.5 vs 131.1 kB); forward B=2 T=512 28.4 vs 18.6 ms | quality parity, memory win, slower forward |
+| Hybrid linear/softmax stack | 2 layers: `ss` 2.7540 vs `ls` 3.5776 vs `ll` 3.6080; 4 layers: `ssss` 3.2468 vs >= 3.6014 for any pattern with a linear layer (60 steps, 1 seed) | linear layers dominate quality |
+| Certified tier pruning (BF16 truncation) | 0 disagreements (10 classes x 64 dims x 2000 samples); certified fraction 0/0/1.0/18.8/49.5/76.6/92.2/100.0% at k=0..7 | proved |
+| Activation fast-slot (ns/elem) | gelu_erf 0.963 (champion, Linf 2.05e-5); gelu_quintic 0.656 ADMIT unresolvable (<3 sigma); rationals reject (9.21/8.17, Linf 5.10e-2/7.53e-2); call floor 0.004 | measured |
+| Algebraic activation certificates | gelu rational <= 0.20082; phi rational <= 0.014237; shipped gelu_erf formula <= 3.6425e-4 inside the clamp + 1.93e-6 tail | proved |
 | Bernstein certificate of the erf rational | sup error on [0, 3.5] **proved <= 1.472e-4** (measured 2.337e-5; plain subdivision 7.7e5) | proved |
 
-Quality numbers are mean final loss on a 37k-char corpus, 120 steps, 2 seeds - a 0.1M-parameter char LM, not a scale claim.
+Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121), 120 steps, 2 seeds unless noted - a 0.1M-parameter char LM, not a scale claim. All rows above are from the CI run on `6befcee` (`ubuntu-latest`).
 
 ---
 
@@ -112,19 +118,23 @@ Quality numbers are mean final loss on a 37k-char corpus, 120 steps, 2 seeds - a
 | Python API | [`spur_math/__init__.py`](spur_math/__init__.py) | ctypes bindings and numpy-friendly wrappers |
 | NN + optimizer | [`spur_math/nn.py`](spur_math/nn.py) | `SpearMLP`, `Adam`, `train_step` |
 | Graph runtime | [`spur_math/graph.py`](spur_math/graph.py) | small op graph with a fusion pass (`matmul_nt` + `gelu`) |
-| MiniGPT | [`spur_math/transformer.py`](spur_math/transformer.py) | char LM: n-layer stack, per-layer softmax/linear attention, KV cache, MLA latent cache, bounded window, save/load |
-| Linear attention | [`spur_math/linear_attn.py`](spur_math/linear_attn.py) | O(N) prefix-scan operator with exact backward |
-| Speculative decoding | [`spur_math/spec_decode.py`](spur_math/spec_decode.py) | greedy draft/verify, exact output |
+| MiniGPT | [`spur_math/transformer.py`](spur_math/transformer.py) | char LM: n-layer stack, per-layer softmax/linear attention, KV cache, MLA latent cache + trained bases + absorbed decode, bounded window, RoPE, save/load |
+| Linear attention | [`spur_math/linear_attn.py`](spur_math/linear_attn.py) | O(N) prefix-scan operator with exact backward (numpy) + fused C scan kernel |
+| Speculative decoding | [`spur_math/spec_decode.py`](spur_math/spec_decode.py) | greedy draft/verify, cached greedy baseline, exact output |
 | Exact numerics | [`spur_math/exact.py`](spur_math/exact.py) | exponent-bucket exact sums/dots, Freivalds check, exact matmul audit |
-| Certificates | [`spur_math/certify.py`](spur_math/certify.py) | exact rational intervals, erf series enclosure, Bernstein-hull certificate |
-| Examples | [`examples/`](examples/) | training, serving, benches (`bench_kv`, `bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`, `bench_photon`) |
+| Certificates | [`spur_math/certify.py`](spur_math/certify.py) | exact rational intervals, erf series enclosure, Bernstein-hull certificate, GELU certificate |
+| Activations | [`spur_math/activations.py`](spur_math/activations.py) | rational-sqrt silu/gelu/phi, softplus Pade, ALU cost table, fast-slot gate, interval certificates |
+| Certified pruning | [`spur_math/certified.py`](spur_math/certified.py) | BF16 truncation with error bounds, certified argmax |
+| FWHT | [`spur_math/fwht.py`](spur_math/fwht.py) | orthonormal fast Walsh-Hadamard transform |
+| PHOTON | [`spur_math/photon.py`](spur_math/photon.py) | full two-level hierarchy: chunk encoder, converter, local decoder, 3 losses |
+| Examples | [`examples/`](examples/) | training, serving, benches (`bench_kv`, `bench_rope`, `bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`, `bench_photon`, `bench_photon_full`, `bench_activations`, `bench_certified`) |
 
 ---
 
 ## Honest limits
 
 - CPU only. There is no universal performance advantage, and the benchmark table above shows where SpearVM loses.
-- The fused GELU approximation has a documented maximum error around 2e-5 (the erf rational is now certified `<= 1.472e-4` on [0, 3.5]).
+- The fused GELU approximation has a documented maximum error around 2e-5 (the erf rational is certified `<= 1.472e-4` on [0, 3.5]; the full shipped GELU formula is certified `<= 3.6425e-4` inside the clamp plus a `1.93e-6` tail).
 - Published Linux packaging needs a new release.
 - The transformer prototypes are measured on a 0.1M-parameter char LM at short context - the qualitative findings (linear-attention quality wall, spec-decode overhead) reproduce published results, but the absolute numbers do not transfer to scale.
 - No bf16/fp16 kernels: there is no avx512_bf16 hardware here to verify them against, and every number in this repo is measured.

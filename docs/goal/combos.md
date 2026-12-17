@@ -90,10 +90,12 @@ forward at 1e-12 while staying at `window` entries; `bench_photon.py`:
 quality full 2.8056 vs window 8 2.7514 (2 seeds - locality costs nothing at
 short context), decode at ctx 256 with window 32: 64 tokens in 18.8 ms
 cached vs 28.2 ms recompute (CI, 1.5x), cache bound 8x smaller.
-Not implemented (scope): the chunk encoder, the context converter and the
-recursive-reconstruction / next-context losses - the full PHOTON hierarchy.
-Once the context window slides the cache is dropped: learned absolute
-position embeddings go stale (same root cause as C1; fixed by RoPE).
+Not implemented in this round (scope): the chunk encoder, the context
+converter and the recursive-reconstruction / next-context losses - the
+full PHOTON hierarchy. Follow-up: implemented as `spur_math/photon.py`
+(see "Follow-up round" below). Once the context window slides the cache is
+dropped: learned absolute position embeddings go stale (same root cause as
+C1; fixed by RoPE in the follow-up, 2.90x faster cached than learned).
 
 ## C6. MLA-style latent KV cache  [DONE, measured]
 
@@ -141,10 +143,64 @@ certificate dominates and is 6.3x loose. Plain interval subdivision gives
 as kernel-forge measured: 2.7e-10 vs 5.9e-1). `tests/test_certify.py`
 asserts bound >= measured, bound < 100x measured and loose > 1e5 x bound.
 
+## Follow-up round (all DONE, CI run on `6befcee`)
+
+- **RoPE sliding-window cache (upgrade of C1/C5)** - `pos="rope"` rotates
+  q/k instead of learned absolute embeddings, so the cache stays exact and
+  bounded beyond ctx. CI (`bench_rope.py`, ctx 256, window 64, 320 tokens,
+  2 layers d 128): `cached == uncached` asserted for both; learned cached
+  872.5 vs uncached 1682.0 ms (1.93x); RoPE cached 301.3 vs uncached
+  1974.3 ms (6.55x); RoPE cached 2.90x faster than learned cached.
+- **Trained MLA bases + absorbed decode (upgrade of C6)** - `train_bases=True`
+  makes Dk/Dv trainable (gradcheck f64); `absorb()` precomputes the
+  absorbed inference weights. CI (`bench_mla.py`): absorbed decode 1.56x
+  (r=8) / 1.51x (r=4) faster than the explicit latent path (max diff
+  2.1e-6 / 1.9e-6), still behind the full cache (51.0 vs 55.4/56.7 ms);
+  quality rank 4: full 2.7308, latent fixed 2.8156, latent trained 2.8235 -
+  trained bases do NOT beat fixed at this budget (negative result kept).
+- **Fused linear-attention C kernel (upgrade of C2)** - `spur_linear_attn_f32`
+  in `src/spur_kernels.c`, bound as `linear_attn_kernel`; f32 matches the
+  f64 reference to 1e-4 relative. CI: 0.09/0.16/0.30/0.58/1.14 ms at
+  T=128..2048 = 87x/183x/351x/714x/1432x vs numpy softmax.
+- **4-layer hybrid ratio curve (upgrade of C4)** - CI, 60 steps, 1 seed,
+  batch 16: `ssss` 3.2468, `lsss` 3.6037, `llss` 3.6014, `llls` 3.6047,
+  `llll` 3.6345 - one linear layer anywhere dominates the loss. Forward
+  B=2 T=512: `ssss` 87.4 ms vs `llll` 70.9 ms.
+- **Spec-decode retry (upgrade of C3)** - draft trained 360 steps (loss
+  2.7578 vs target 2.6006), cached greedy baseline added (`greedy_cached`,
+  exact). CI: plain 24.5 ms, cached 15.8 ms, spec K=2/4/8 42.9/56.6/100.7 ms
+  = 0.57x/0.43x/0.24x uncached and 0.37x/0.28x/0.16x cached, acceptance
+  30.0/15.0/7.5% - still a loss (negative result kept).
+- **Full PHOTON hierarchy (upgrade of C5)** - `spur_math/photon.py`:
+  chunk encoder, causal context block, converter (R conditioning vectors),
+  local decoder, reconstruction + next-context MSE losses. CI
+  (`bench_photon_full.py`): 2.7957 vs MiniGPT 2.7857 mean loss (2 seeds,
+  120 steps), 140601 vs 51001 params; KV cache at T=256 22528 vs 131072 B
+  (5.82x smaller); forward B=2 T=512 28.4 vs 18.6 ms.
+- **C9 Certified tier pruning (xeno)** - `spur_math/certified.py`:
+  `bf16_truncate`, `trunc_error_bound` (exact formula), `certified_argmax`.
+  CI (`bench_certified.py`): 0 disagreements; certified fraction k=0..7:
+  0/0/1.0/18.8/49.5/76.6/92.2/100.0%.
+- **C10 Activation fast-slot + algebraic certificates (superspear +
+  kernel-forge)** - `spur_math/activations.py`: rational-sqrt silu/gelu/phi,
+  softplus Pade, exact softsign, Wasserstein-1, ALU cost table, fast-slot
+  gate, centered-interval certificates. CI: call floor 0.004 ns/elem;
+  `gelu_erf` 0.963 ns/elem champion (Linf 2.05e-5); `gelu_quintic` 0.656
+  ns/elem, Linf 1.74e-2, ADMIT unresolvable (<3 sigma); rational gelu/silu
+  reject (9.21/8.17 ns/elem, Linf 5.10e-2/7.53e-2); certificates gelu
+  rational <= 0.20082, phi rational <= 0.014237. GELU certificate
+  (`certify_gelu_erf`): <= 3.6425e-4 inside the clamp + 1.93e-6 tail.
+- **C11 Orthonormal FWHT (xeno)** - `spur_math/fwht.py`: `fwht_last_axis`,
+  self-inverse, preserves L2 norm and inner products, zero-pads to a power
+  of two, dtype preserved (tests).
+
 ## Top picks for this run
 
-All eight combos are now DONE or explicitly scoped: C1-C4, C6-C8 measured, C5
-at the decoder primitive (the full hierarchy is documented as not
-implemented). The remaining upgrades are the ones each entry names: RoPE for
-a sliding cache, a trained MLA, the 8-layer 7:1 layout, the PHOTON chunk
-encoder with its two extra losses.
+All eight combos are DONE or explicitly scoped: C1-C4, C6-C8 measured, C5
+at the decoder primitive. The follow-up round closed every named upgrade:
+RoPE (sliding cache), trained MLA + absorbed decode, fused C kernel,
+4-layer hybrid curve, 360-step spec-decode retry, the full PHOTON hierarchy
+(one coarse level), plus certified BF16 tier pruning, the activation
+fast-slot family with certificates and orthonormal FWHT. The remaining
+upgrades are longer training budgets (8-layer 7:1, MLA at scale) and a
+nested multi-level PHOTON.

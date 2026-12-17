@@ -55,3 +55,22 @@ combinations - measured, not asserted.
     at short context (2.7514 vs 2.8056), 8x cache bound.
   - Bernstein certificate of the shipped erf rational (C8): proved
     1.472e-4 vs measured 2.337e-5; plain subdivision 7.7e5.
+- M4 follow-up round (CI run 50086711276 on `6befcee`, all green):
+  - RoPE sliding-window cache: cached == uncached asserted; ctx 256 /
+    window 64: RoPE 6.55x vs uncached, 2.90x faster than learned cached.
+  - Trained MLA bases + absorbed decode: absorbed 1.56x/1.51x faster than
+    the latent path, still behind full cache; trained bases do not beat
+    fixed at the budget (2.8235 vs 2.8156 vs full 2.7308).
+  - Fused linear-attention C kernel: 1432x vs numpy softmax at T=2048.
+  - 4-layer hybrid curve: `ssss` 3.2468 vs >= 3.6014 for any pattern with
+    a linear layer (60 steps, 1 seed).
+  - Spec-decode retry (360-step draft, cached greedy baseline): still a
+    loss - 0.37x/0.28x/0.16x vs cached greedy, acceptance 30/15/7.5%.
+  - PHOTON full hierarchy (1 level): 2.7957 vs 2.7857 loss, 5.82x smaller
+    KV cache at T=256, forward 28.4 vs 18.6 ms.
+  - Certified BF16 tier pruning (xeno): 0 disagreements, up to 100%
+    certified at k=7.
+  - Activation fast-slot + certificates: gelu_erf 0.963 ns/elem champion,
+    gelu_quintic ADMIT unresolvable (<3 sigma), rationals reject; gelu_erf
+    formula certified <= 3.6425e-4 + 1.93e-6 tail.
+  - Orthonormal FWHT: self-inverse, norm/inner-product preserving (tests).
