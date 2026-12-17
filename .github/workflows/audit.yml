@@ -111,6 +111,10 @@ jobs:
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_tokenizer.py
 
+      - name: GGUF sidecar bench (lossless rebuild)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_sidecar.py
+
       - name: Scale bench (~1M params, ctx 256) + perf registry
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_scale.py perf_registry.json

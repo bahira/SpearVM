@@ -140,6 +140,11 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 | int8 KV bound | [`spur_math/kv8.py`](spur_math/kv8.py) | int8 key/value quantization, exact score bound, certified argmax, output bound |
 | Checkpoints | [`spur_math/checkpoint.py`](spur_math/checkpoint.py) | mmap container: 64-byte header, JSON index, CRC32, zero-copy views |
 | `.xnt` interop | [`spur_math/xnt.py`](spur_math/xnt.py) | read/write xeno's XNT1 shard container (raw entries, zero-copy mmap) |
+| GGUF | [`spur_math/gguf.py`](spur_math/gguf.py), [`spur_math/gguf_sidecar.py`](spur_math/gguf_sidecar.py) | mmap tensor-table reader (F32/F16/BF16), lossless sidecar pack/unpack with sha256 rebuild |
+| Sampling | [`spur_math/sampling.py`](spur_math/sampling.py) | exact lazy categorical sampler from bounded integer weights (envelope + squeeze) |
+| Decision certificates | [`spur_math/margins.py`](spur_math/margins.py) | exact integer margin table, re-checkable `verify()`, box certification |
+| BF16 codec | [`spur_math/bf16_codec.py`](spur_math/bf16_codec.py) | lossless Top7-3Bit (exponent LUT + escape stream), raw fallback |
+| Quality gates | [`spur_math/quality.py`](spur_math/quality.py) | weight-swap PPL gate, magnitude-decile error, killed weights, cosine |
 | Linear attention | [`spur_math/linear_attn.py`](spur_math/linear_attn.py) | O(N) prefix-scan operator with exact backward (numpy) + fused C scan kernel |
 | Speculative decoding | [`spur_math/spec_decode.py`](spur_math/spec_decode.py) | greedy draft/verify, cached greedy baseline, exact output |
 | Exact numerics | [`spur_math/exact.py`](spur_math/exact.py) | exponent-bucket exact sums/dots, Freivalds check, exact matmul audit |

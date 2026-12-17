@@ -47,3 +47,21 @@ def test_pkg_jit_four_inputs():
     out = np.zeros(100)
     jit.run_map(h, ins, out)
     assert float(np.max(np.abs(out - sum(ins)))) < 1e-13
+
+
+def test_jit_cache_is_content_addressed(tmp_path, monkeypatch):
+    """The build cache name is the content hash: a source or header change
+    gives a new name (a rebuild), identical inputs reuse the same file."""
+    monkeypatch.setattr(jit, "_ROOT", str(tmp_path))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "include").mkdir()
+    src = tmp_path / "src" / jit._src_name
+    src.write_text("int a;")
+    d1 = jit._content_digest()
+    assert d1 == jit._content_digest()
+    assert jit._DIGEST in jit._dll_path
+    src.write_text("int b;")
+    d2 = jit._content_digest()
+    assert d2 != d1
+    (tmp_path / "include" / "x.h").write_text("/* h */")
+    assert jit._content_digest() != d2

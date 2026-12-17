@@ -1630,3 +1630,119 @@ void spur_topk_f32(const float* x,long long n,long long k,float* vals,long long*
     memcpy(idx,hi,sizeof(long long)*k);
     free(hv); free(hi);
 }
+
+/* ============== BF16 activations x F32 weights GEMV =====================
+   y[i] = sum_j W[i*n+j] * bf16_to_f32(x[j]), x in bfloat16 (u16 bit
+   patterns), W float32 row-major m x n. bf16 -> f32 is an exact widening
+   (the low 16 mantissa bits are zero), so this is the f32 GEMV up to the
+   FMA order - and the one bf16 path that needs no avx512_bf16: load 8 u16,
+   zero-extend to u32, shift left 16, reinterpret as f32. */
+void spur_gemv_bf16a_f32w(const unsigned short* x,const float* W,float* y,
+                         long long m,long long n){
+    #pragma omp parallel for schedule(static) if(m>8)
+    for(long long i=0;i<m;i++){
+        const float* wr=W+i*n;
+        __m256 acc=_mm256_setzero_ps();
+        long long j=0;
+        for(;j+8<=n;j+=8){
+            __m128i x16=_mm_loadu_si128((const __m128i*)(const void*)(x+j));
+            __m256 xf=_mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(x16),16));
+            acc=_mm256_fmadd_ps(_mm256_loadu_ps(wr+j),xf,acc);
+        }
+        float s=hsum8(acc);
+        for(;j<n;j++){                    /* tail: the scalar widening */
+            unsigned int bits=((unsigned int)x[j])<<16;
+            float xf; memcpy(&xf,&bits,4);
+            s+=wr[j]*xf;
+        }
+        y[i]=s;
+    }
+}
+
+/* ================= Exact f32 sum (Kulisch accumulator) ==================
+   Every f32 is an integer multiple of 2^-149, so it is summed into int64
+   buckets holding mantissas in units of 2^(b-149): bucket b = e-1 for a
+   normal (e>=1), bucket 0 for subnormals. The double is then built by
+   adding the buckets in exactly representable chunks while a two-sum
+   residual grid tracks the rounding error exactly (invariant:
+   sum of buckets == total + residual). Folding the residual once more
+   leaves a second residual: when it is zero, the double IS the exact sum
+   (a proof, not an estimate). Unlike xeno's fold (e < 255 silently
+   skipped), NaN/Inf are explicit and win over the finite part.
+   Return: 0 exact, 1 inexact (not proven / bucket overflow), 2 non-finite. */
+#define KSUM_B 254
+#define KSUM_EB 2130         /* residual grid: double buckets, unit 2^-149 */
+#define KSUM_EOFF 1000       /* index = exponent_field - 926 + KSUM_EOFF */
+
+static int _ksum_err_add(long long* eb,double err){
+    unsigned long long bits; memcpy(&bits,&err,8);
+    const int te=(int)((bits>>52)&0x7FF);
+    unsigned long long tm=bits&((1ULL<<52)-1);
+    if(te==2047||(te==0&&tm==0)) return 1;   /* inf/nan impossible, 0 fine */
+    if(te==0) return 0;                     /* subnormal double: cannot place */
+    tm|=1ULL<<52;
+    const int b=te-926+KSUM_EOFF;
+    if(b<0||b>=KSUM_EB) return 0;
+    const long long v=(bits>>63)?-(long long)tm:(long long)tm;
+    long long nv;
+    if(__builtin_add_overflow(eb[b],v,&nv)) return 0;
+    eb[b]=nv;
+    return 1;
+}
+
+/* Fold grid g into *total with exact chunks; rounding errors go to res. */
+static int _ksum_fold(const long long* g,int nb,int base,double* total,
+                      long long* res){
+    int ok=1;
+    for(int b=0;b<nb;b++){
+        long long v=g[b];
+        while(v){
+            long long chunk=v%(1LL<<52);          /* |chunk| < 2^52: exact */
+            if(chunk==0) chunk=(v>0?1LL<<52:-(1LL<<52));  /* multiple of 2^52 */
+            v-=chunk;
+            const double a=ldexp((double)chunk,(long long)b+base);
+            const double s=*total+a;
+            const double bb=s-*total;
+            const double err=(*total-(s-bb))+(a-bb);   /* Knuth two-sum */
+            if(!_ksum_err_add(res,err)) ok=0;
+            *total=s;
+        }
+    }
+    return ok;
+}
+
+int spur_kulisch_sum_f32(const float* x,long long n,double* out){
+    long long bk[KSUM_B];
+    for(int i=0;i<KSUM_B;i++) bk[i]=0;
+    int nan_seen=0, pos_inf=0, neg_inf=0, overflow=0;
+    for(long long i=0;i<n;i++){
+        unsigned int bits; memcpy(&bits,&x[i],4);
+        const int e=(int)((bits>>23)&0xFF);
+        const long long m=(long long)(bits&0x7FFFFF);
+        const int neg=(int)(bits>>31);
+        if(e==255){ if(m) nan_seen=1; else if(neg) neg_inf=1; else pos_inf=1; continue; }
+        long long v=e?m|0x800000:m;             /* 24-bit significand */
+        const int b=e?e-1:0;
+        if(neg) v=-v;
+        long long nv;
+        if(__builtin_add_overflow(bk[b],v,&nv)) overflow=1; else bk[b]=nv;
+    }
+    double total=0.0;
+    int ok=!overflow;
+    long long* eb1=calloc(KSUM_EB,sizeof(long long));
+    long long* eb2=ok?calloc(KSUM_EB,sizeof(long long)):NULL;
+    if(!eb1||!eb2) ok=0;
+    if(ok){
+        ok=_ksum_fold(bk,KSUM_B,-149,&total,eb1)&&ok;
+        ok=_ksum_fold(eb1,KSUM_EB,-149-KSUM_EOFF,&total,eb2)&&ok;
+        for(int b=0;b<KSUM_EB&&ok;b++) if(eb2[b]) ok=0;   /* not proven */
+    }
+    int exact=ok&&!nan_seen&&!pos_inf&&!neg_inf;
+    free(eb1); free(eb2);
+    if(nan_seen||(pos_inf&&neg_inf)) total=NAN;
+    else if(pos_inf) total=INFINITY;
+    else if(neg_inf) total=-INFINITY;
+    *out=total;
+    return (nan_seen||pos_inf||neg_inf)?2:(exact?0:1);
+}

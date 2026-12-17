@@ -571,3 +571,44 @@ def topk(x, k):
     _topk_f32(x.ctypes.data_as(_PF), x.size, k, vals.ctypes.data_as(_PF),
               idx.ctypes.data_as(ctypes.POINTER(ctypes.c_longlong)))
     return vals, idx
+
+
+_bf16_gemv = _dll.spur_gemv_bf16a_f32w
+_bf16_gemv.argtypes = [ctypes.POINTER(ctypes.c_uint16), _PF, _PF,
+                      ctypes.c_longlong, ctypes.c_longlong]
+_bf16_gemv.restype = None
+_kulisch = _dll.spur_kulisch_sum_f32
+_kulisch.argtypes = [_PF, ctypes.c_longlong, ctypes.POINTER(ctypes.c_double)]
+_kulisch.restype = ctypes.c_int
+
+
+def bf16_widen(x):
+    """uint16 bf16 bit patterns -> float32 exactly (the low 16 bits are zero)."""
+    x = np.ascontiguousarray(x, dtype=np.uint16)
+    return (x.astype(np.uint32) << 16).view(np.float32)
+
+
+def gemv_bf16a_f32w(x, w):
+    """w @ bf16_widen(x) in the C kernel: bf16 activations x f32 weights on
+    plain AVX2 (no avx512_bf16 needed). x (n,) uint16, w (m, n) float32."""
+    x = np.ascontiguousarray(x, dtype=np.uint16).ravel()
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    m, n = w.shape
+    if x.size != n:
+        raise ValueError(f"gemv_bf16a_f32w: x has {x.size} values, w expects {n}")
+    y = np.empty(m, np.float32)
+    _bf16_gemv(x.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+               w.ctypes.data_as(_PF), y.ctypes.data_as(_PF),
+               ctypes.c_longlong(m), ctypes.c_longlong(n))
+    return y
+
+
+def kulisch_sum(x):
+    """Exact f32 sum in the C kernel (Kulisch buckets + residual check).
+    Returns (sum: float, exact: bool); NaN/Inf propagate with exact False.
+    exact means the returned double IS the exact rational sum."""
+    x = np.ascontiguousarray(x, dtype=np.float32).ravel()
+    out = ctypes.c_double(0.0)
+    st = _kulisch(x.ctypes.data_as(_PF), ctypes.c_longlong(x.size),
+                  ctypes.byref(out))
+    return out.value, st == 0
