@@ -22,6 +22,25 @@ documentation, generate tokens, save, reload, finetune on one document,
 generate again. `examples/char_lm.py` is the smaller MLP version of the same
 loop (train / generate / finetune) built on `spur_math.nn`.
 
+## Variants on the technique-synthesis branches
+
+- `attn="linear"` or a per-layer pattern of `l`/`s` (e.g. `"llllllls"`):
+  O(N) linear attention layers with an exact backward, or a hybrid stack.
+- `window=W`: bounded local attention; the causal mask drops keys older than
+  W and a truncated KV cache tracks the absolute offset (`start`).
+- KV cache: `_forward(idx, kv=...)` processes only new tokens and extends the
+  cache in place (exact vs full recompute, bit-exact in f64).
+- `kv_rank=r` (MLA-style latent cache): the cache holds k.Dk and v.Dv
+  (2r values per position) and the up-projections are absorbed into the
+  query and output; `train_bases=True` makes Dk/Dv trainable and
+  `absorb()` precomputes the absorbed inference weights.
+- `pos="rope"`: rotary positions on q/k instead of learned absolute
+  embeddings, so the cache stays exact beyond ctx while bounded at ctx or
+  `window` (learned absolute embeddings go stale when the window slides).
+- `spur_math/photon.py`: `PhotonLM`, the PHOTON two-level hierarchy
+  prototype (chunk encoder, converter, local decoder, next-context and
+  reconstruction losses).
+
 ## New C kernels (`src/spur_kernels.c`)
 
 | Kernel | f32 | f64 | Notes |
@@ -67,8 +86,9 @@ asserted quantities (checkpoint identity, loss decrease) are checked by
 
 ## Limits and deferred items
 
-- One block, no dropout, no weight tying, no KV cache: this is the smallest
-  complete GPT, not a fast large one.
+- No dropout, no weight tying: this is the smallest complete GPT, not a
+  fast large one. (KV cache, sliding window, MLA latent cache, RoPE and
+  linear-attention layers are the variants above.)
 - bf16/fp16 is **not implemented**: it needs `avx512_bf16` hardware that is
   not available on the test machine, so it could not be verified - shipping an
   unverifiable kernel would violate the repository's "every number measured"

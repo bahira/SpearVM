@@ -7,7 +7,9 @@ context. Run on CI for stable timings.
 
 The 7:1 hybrid at 8 layers is the MiniMax layout but beyond this bench's
 budget; the 2-layer patterns answer the same question at the smallest scale:
-does mixing linear and softmax recover the softmax quality?
+does mixing linear and softmax recover the softmax quality? A budget-trimmed
+4-layer ratio curve (1 seed, 60 steps, batch 16) then checks whether the
+trend holds as the softmax share grows from 0/4 to 4/4.
 """
 import glob
 import os
@@ -21,6 +23,7 @@ from spur_math.transformer import Adam, MiniGPT, train_step  # noqa: E402
 
 CTX, D, HEADS, HIDDEN = 24, 64, 4, 128
 PATTERNS = ("ss", "ls", "ll")
+PATTERNS4 = ("ssss", "lsss", "llss", "llls", "llll")
 
 
 def load_text(root):
@@ -62,6 +65,19 @@ for pat in PATTERNS:
     print(f"{pat:4s} final loss over {STEPS} steps: "
           f"{losses[0]:.4f} / {losses[1]:.4f} (seeds 0/1), mean {np.mean(losses):.4f}")
 
+# 4-layer ratio curve, budget-trimmed: 1 seed (0), 60 steps, batch 16
+STEPS4, BATCH4 = 60, 16
+for pat in PATTERNS4:
+    m = MiniGPT(vocab=len(chars), ctx=CTX, d=D, heads=HEADS, hidden=HIDDEN,
+                seed=0, attn=pat)
+    opt = Adam(m, lr=3e-3)
+    rng = np.random.default_rng(0)
+    for _ in range(STEPS4):
+        sel = rng.integers(0, len(X), BATCH4)
+        loss = train_step(m, opt, X[sel], y[sel])
+    print(f"{pat:4s} 4-layer final loss over {STEPS4} steps "
+          f"(seed 0, batch {BATCH4}): {loss:.4f}")
+
 # speed: one forward at a long context (train mode, no cache)
 T = 512
 for pat in PATTERNS:
@@ -69,6 +85,16 @@ for pat in PATTERNS:
                 seed=0, attn=pat)
     idx = np.random.default_rng(0).integers(0, len(chars), (2, T))
     m._forward(idx)                            # warm-up
+    t0 = time.perf_counter()
+    for _ in range(2):
+        m._forward(idx)
+    dt = (time.perf_counter() - t0) / 2
+    print(f"{pat:4s} forward B=2 T={T}: {dt * 1e3:.1f} ms")
+for pat in PATTERNS4:
+    m = MiniGPT(vocab=len(chars), ctx=T, d=D, heads=HEADS, hidden=HIDDEN,
+                seed=0, attn=pat)
+    idx = np.random.default_rng(0).integers(0, len(chars), (2, T))
+    m._forward(idx)
     t0 = time.perf_counter()
     for _ in range(2):
         m._forward(idx)

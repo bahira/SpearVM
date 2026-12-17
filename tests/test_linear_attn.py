@@ -16,6 +16,21 @@ def test_forward_matches_quadratic_reference():
         assert fast.shape == v.shape
 
 
+def test_c_kernel_matches_numpy():
+    """The fused C scan kernel equals the numpy operator (f32 vs f64)."""
+    from spur_math import linear_attn_kernel
+    rng = np.random.default_rng(2)
+    q, k, v = (rng.standard_normal((2, 33, 3, 8)).astype(np.float32)
+               for _ in range(3))
+    for normalize in (True, False):
+        ref = linear_attn(q.astype(np.float64), k.astype(np.float64),
+                          v.astype(np.float64), normalize=normalize)
+        got = linear_attn_kernel(q, k, v, normalize=normalize)
+        # f32 scan vs the f64 reference: relative to the output scale
+        assert np.abs(got - ref).max() < 1e-4 * max(1.0, np.abs(ref).max()), \
+            normalize
+
+
 def test_backward_matches_finite_differences():
     rng = np.random.default_rng(1)
     q, k, v = (rng.standard_normal((1, 6, 2, 3)) for _ in range(3))

@@ -493,3 +493,25 @@ def matmul_nt_gelu_train(a, b, bias=None):
     _mm_gelu_train(a.ctypes.data_as(_PF), b.ctypes.data_as(_PF), bp,
                    c.ctypes.data_as(_PF), pre.ctypes.data_as(_PF), m, k, n)
     return c, pre
+
+
+_linear_attn_f32 = _dll.spur_linear_attn_f32
+_linear_attn_f32.argtypes = ([_PF] * 4 + [ctypes.c_longlong] * 4
+                             + [ctypes.c_float, ctypes.c_int])
+_linear_attn_f32.restype = None
+
+
+def linear_attn_kernel(q, k, v, eps=1e-6, normalize=True):
+    """O(N) causal linear attention in the SpearVM C kernel (float32).
+    q, k, v: (B, T, h, hd) -> out (B, T, h, hd); hd <= 64."""
+    q = np.ascontiguousarray(q, dtype=np.float32)
+    k = np.ascontiguousarray(k, dtype=np.float32)
+    v = np.ascontiguousarray(v, dtype=np.float32)
+    assert q.ndim == 4 and q.shape == k.shape == v.shape
+    B, T, h, hd = q.shape
+    assert hd <= 64, "spur_linear_attn_f32 supports hd <= 64"
+    out = np.empty_like(q)
+    _linear_attn_f32(q.ctypes.data_as(_PF), k.ctypes.data_as(_PF),
+                     v.ctypes.data_as(_PF), out.ctypes.data_as(_PF),
+                     B, T, h, hd, float(eps), 1 if normalize else 0)
+    return out

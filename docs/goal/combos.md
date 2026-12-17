@@ -3,9 +3,8 @@
 Milestone M3. Each combo: the ingredients (with their sources), what is
 genuinely new about the combination, feasibility on CPU with the current
 bricks, and how it would be verified. "Novelty" is judged against the sources
-surveyed in `survey.md`, `survey-forge-arch.md` and (pending)
-`survey-superspear.md`, `survey-xeno.md` - a combo is novel when no single
-source does it.
+surveyed in `survey.md`, `survey-forge-arch.md`, `survey-superspear.md` and
+`survey-xeno.md` - a combo is novel when no single source does it.
 
 Ranking is by (verifiable here) x (value) / (effort).
 

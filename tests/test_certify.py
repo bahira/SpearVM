@@ -6,7 +6,7 @@ from fractions import Fraction
 import numpy as np
 
 from spur_math.certify import (Iv, bernstein_hull, certify_erf_rational,
-                               erf_series_iv)
+                               certify_gelu_erf, erf_series_iv)
 
 # the erf rational shipped in src/spur_kernels.c (spur_k_gelu_erf)
 PN = [1.12841751266903279e+00, 1.83482771948230095e-01, 5.73373674730976793e-02,
@@ -62,3 +62,35 @@ def test_certificate_dominates_the_measured_error():
     # the Bernstein hull vs plain interval subdivision: the dependency
     # problem, orders of magnitude (kernel-forge measured 2.7e-10 vs 5.9e-1)
     assert float(loose) > float(bound) * 10 ** 5
+
+
+def test_gelu_erf_certificate_dominates_measured_error():
+    """certify_gelu_erf: rigorous bounds for the shipped formula, inside the
+    clamp and in the saturation tail, both tight enough to be useful."""
+    inside, tail = certify_gelu_erf(PN, QD)
+    c = 0.7071067811865476
+    X = 3.5 / c
+
+    def approx(x):
+        u = x * c
+        y = u * u
+        p = np.zeros_like(y)
+        q = np.zeros_like(y)
+        for a in reversed(PN):
+            p = p * y + a
+        for a in reversed(QD):
+            q = q * y + a
+        h = np.where(u > 3.5, 1.0, np.where(u < -3.5, -1.0, u * p / q))
+        return 0.5 * x * (1.0 + h)
+
+    erf = np.vectorize(math.erf)
+    true = lambda x: 0.5 * x * (1.0 + erf(x / np.sqrt(2)))
+    x = np.linspace(-X, X, 40001)
+    err_in = float(np.abs(approx(x) - true(x)).max())
+    assert float(inside) >= err_in            # rigorous bound holds
+    assert float(inside) < err_in * 100       # and is not vacuous
+    xs = np.concatenate([np.linspace(X * 1.001, 12, 400),
+                         -np.linspace(X * 1.001, 12, 400)])
+    err_out = float(np.abs(approx(xs) - true(xs)).max())
+    assert float(tail) >= err_out
+    assert float(tail) < 1e-5

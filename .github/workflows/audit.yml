@@ -67,6 +67,18 @@ jobs:
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_kv.py
 
+      - name: RoPE sliding-window cache bench (exactness + speed)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_rope.py
+
+      - name: Activation fast-slot bench (floor, gate, ALU table)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_activations.py
+
+      - name: Certified tier pruning bench (zero disagreement)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_certified.py
+
       - name: Linear attention bench (O(N) vs softmax)
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_linear_attn.py
@@ -86,3 +98,7 @@ jobs:
       - name: PHOTON-lite window bench (quality, bounded decode)
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_photon.py
+
+      - name: PHOTON full hierarchy bench (quality, cache, speed)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_photon_full.py

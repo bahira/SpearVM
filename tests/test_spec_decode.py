@@ -1,7 +1,7 @@
 """Speculative decoding: exactness (identical to plain greedy) + acceptance."""
 import numpy as np
 
-from spur_math.spec_decode import greedy, spec_greedy
+from spur_math.spec_decode import greedy, greedy_cached, spec_greedy
 from spur_math.transformer import MiniGPT
 
 
@@ -27,3 +27,8 @@ def test_spec_greedy_is_exactly_plain_greedy():
 def test_spec_greedy_f32():
     target, draft = _pair(np.float32)
     assert spec_greedy(target, draft, "abc", 12, K=3)[0] == greedy(target, "abc", 12)
+
+
+def test_greedy_cached_is_exact():
+    target, _ = _pair()
+    assert greedy_cached(target, "abc", 18) == greedy(target, "abc", 18)

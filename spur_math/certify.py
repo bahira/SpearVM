@@ -230,3 +230,33 @@ def certify_erf_rational(pn, qn, x_max=Fraction(7, 2), n=60, nsub=8):
         loose = max(loose, abs(e.lo), abs(e.hi))
 
     return bound * x_max / qiv.lo, loose * x_max / qiv.lo
+
+
+def certify_gelu_erf(pn, qn, x_max=Fraction(7, 2), n=60, nsub=8):
+    """Rigorous error bound of the shipped gelu_erf formula
+    g(x) = 0.5 x (1 + r(x c)), c = 0.7071067811865476 (the f64 literal in
+    `spur_k_gelu_erf`), r = the erf rational, clamped at |x c| > x_max.
+
+    Returns (inside, tail), both Fractions: `inside` bounds |g - gelu| on
+    |x| <= X = x_max / c (rational error B of r, plus the mean-value term
+    (2/sqrt(pi)) delta X of the c-vs-1/sqrt(2) rounding, times 0.5 X);
+    `tail` bounds the clamp error for |x| > X via the standard inequality
+    erfc(t) <= exp(-t^2) / (t sqrt(pi)), so the error is at most
+    exp(-X^2/2)/sqrt(2 pi) <= exp(-t0)/sqrt(2 pi) with t0 = 12.24 <= X^2/2,
+    and exp(-t0) <= 1 / sum_{k<=24} t0^k/k!.
+    """
+    c = Fraction(0.7071067811865476)
+    x_max = Fraction(x_max)
+    X = x_max / c
+    b, _ = certify_erf_rational(pn, qn, x_max=x_max, n=n, nsub=nsub)
+    sq = Iv(Fraction(1, 2)).sqrt()          # enclosure of 1/sqrt(2)
+    delta = max(abs(c - sq.lo), abs(c - sq.hi))
+    inside = X / 2 * (b + TWO_OVER_SQRT_PI.hi * delta * X)
+
+    t0 = Fraction(1224, 100)
+    s, term = Fraction(1), Fraction(1)
+    for k in range(1, 25):
+        term = term * t0 / k
+        s += term
+    tail = Fraction(1) / s / (Iv(2) * Iv(*PI)).sqrt().lo
+    return inside, tail

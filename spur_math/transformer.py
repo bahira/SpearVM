@@ -58,8 +58,10 @@ def _parse_attn(attn):
 
 class MiniGPT:
     def __init__(self, vocab, ctx=32, d=64, heads=2, hidden=128, seed=0,
-                 dtype=np.float32, attn="softmax", kv_rank=None, window=None):
+                 dtype=np.float32, attn="softmax", kv_rank=None, window=None,
+                 pos="learned", train_bases=False):
         assert d % heads == 0
+        assert pos in ("learned", "rope")
         if window is not None:
             assert 1 <= window <= ctx
         self.vocab, self.ctx, self.d = vocab, ctx, d
@@ -69,6 +71,18 @@ class MiniGPT:
         self.n_layers = L = len(self.attn_layers)
         self.kv_rank = kv_rank
         self.window = window
+        self.pos = pos
+        self.train_bases = bool(train_bases)
+        if pos == "rope":
+            # RoPE is a per-query/key rotation: the kernel-trick linear layers
+            # have no place for it, and the MLA latent path is not combined.
+            assert all(a == "softmax" for a in self.attn_layers), \
+                "pos='rope' requires softmax attention layers"
+            assert kv_rank is None, "pos='rope' is not combined with kv_rank"
+            assert self.dh % 2 == 0, "RoPE needs an even head dim"
+            self.rope_inv = 1.0 / (10000.0 ** (np.arange(0, self.dh, 2) / self.dh))
+        if train_bases:
+            assert kv_rank is not None, "train_bases needs kv_rank"
         self.scale = 1.0 / np.sqrt(self.dh)
         self.dtype = np.dtype(dtype)
         self.eps = 1e-5
@@ -79,8 +93,9 @@ class MiniGPT:
         def rnd(*shape, scale):
             return (rng.standard_normal(shape) * scale).astype(dt)
 
-        p = {"tok_emb": rnd(vocab, d, scale=0.02),
-             "pos_emb": rnd(ctx, d, scale=0.02)}
+        p = {"tok_emb": rnd(vocab, d, scale=0.02)}
+        if pos == "learned":
+            p["pos_emb"] = rnd(ctx, d, scale=0.02)
         for i in range(L):
             p.update({
                 f"ln1_g.{i}": np.ones(d, dt), f"ln1_b.{i}": np.zeros(d, dt),
@@ -98,8 +113,10 @@ class MiniGPT:
                   "Wout": rnd(vocab, d, scale=1 / np.sqrt(d)),
                   "bout": np.zeros(vocab, dt)})
         self.params = p
-        # MLA-style latent cache projections (fixed, not trained): per head,
-        # an orthonormal basis of rank kv_rank - exact at kv_rank == dh.
+        # MLA-style latent cache projections: per head, an orthonormal basis
+        # of rank kv_rank - exact at kv_rank == dh. Fixed by default; with
+        # train_bases=True they join the params and get gradients (a trained
+        # MLA learns its latent subspace).
         if kv_rank is not None:
             assert 1 <= kv_rank <= self.dh
             self.Dk = np.empty((L, self.h, self.dh, kv_rank), dt)
@@ -108,7 +125,35 @@ class MiniGPT:
                 for hh in range(self.h):
                     self.Dk[i, hh] = np.linalg.qr(rng.standard_normal((self.dh, self.dh)))[0][:, :kv_rank]
                     self.Dv[i, hh] = np.linalg.qr(rng.standard_normal((self.dh, self.dh)))[0][:, :kv_rank]
+            if self.train_bases:
+                p["Dk"], p["Dv"] = self.Dk, self.Dv
+        self._absorbed = None
         self._mask_cache = {}
+
+    def _bases(self):
+        """(Dk, Dv) from params when trained (Adam re-views them), else the
+        fixed arrays."""
+        if self.train_bases:
+            return self.params["Dk"], self.params["Dv"]
+        if self.kv_rank is None:
+            return None, None
+        return self.Dk, self.Dv
+
+    def _rope(self, x, pos_start, inverse=False):
+        """Rotate pairs of the last axis by absolute position (RoPE).
+        Applied to q and k; the inverse undoes it in the backward."""
+        B, T, h, dh = x.shape
+        ang = (np.arange(pos_start, pos_start + T, dtype=np.float64)[:, None]
+               * self.rope_inv[None, :])
+        c = np.cos(ang).astype(self.dtype)[None, :, None, :]
+        s = np.sin(ang).astype(self.dtype)[None, :, None, :]
+        if inverse:
+            s = -s
+        xe, xo = x[..., 0::2], x[..., 1::2]
+        out = np.empty_like(x)
+        out[..., 0::2] = xe * c - xo * s
+        out[..., 1::2] = xe * s + xo * c
+        return out
 
     # ---- forward -----------------------------------------------------------
     def _mask(self, t):
@@ -151,6 +196,43 @@ class MiniGPT:
                                      _contig(D[hh].T)).reshape(B, T, r)
         return out
 
+    def _unproj(self, y, D):
+        """Per-head (B, T, h, r) @ D^T -> (B, T, h, dh), D (h, dh, r)."""
+        B, T, h, r = y.shape
+        dh = D.shape[1]
+        out = np.empty((B, T, h, dh), self.dtype)
+        for hh in range(h):
+            out[:, :, hh] = matmul_nt(y[:, :, hh].reshape(-1, r),
+                                      _contig(D[hh])).reshape(B, T, dh)
+        return out
+
+    def absorb(self):
+        """Precompute the MLA-absorbed inference weights: Wq/Wk/Wv down-
+        projected by Dk/Dv, Wo up-projected by Dv. A latent-cache decode then
+        runs plain r-dim attention with no per-token basis projections (and
+        r/d of the projection FLOPs). Cleared by Adam.step() - weights move."""
+        assert self.kv_rank is not None, "absorb() needs kv_rank"
+        Dk, Dv = self._bases()
+        p, r, h, dh, d = self.params, self.kv_rank, self.h, self.dh, self.d
+        dt = self.dtype
+        out = []
+        for i in range(self.n_layers):
+            Wq, Wk, Wv, Wo = (p[f"Wq.{i}"], p[f"Wk.{i}"], p[f"Wv.{i}"], p[f"Wo.{i}"])
+            Wq_l = np.empty((h * r, d), dt)
+            Wk_l = np.empty((h * r, d), dt)
+            Wv_l = np.empty((h * r, d), dt)
+            Wo_l = np.empty((d, h * r), dt)
+            for hh in range(h):
+                sl = slice(hh * dh, (hh + 1) * dh)
+                Dkh = Dk[i, hh].astype(dt)
+                Dvh = Dv[i, hh].astype(dt)
+                Wq_l[hh * r:(hh + 1) * r] = Dkh.T @ Wq[sl]
+                Wk_l[hh * r:(hh + 1) * r] = Dkh.T @ Wk[sl]
+                Wv_l[hh * r:(hh + 1) * r] = Dvh.T @ Wv[sl]
+                Wo_l[:, hh * r:(hh + 1) * r] = Wo[:, sl] @ Dvh
+            out.append({"Wq": Wq_l, "Wk": Wk_l, "Wv": Wv_l, "Wo": Wo_l})
+        self._absorbed = out
+
     def _attn_latent(self, q, ck, cv, Dk, Dv, t_past=0, window=None, start=0):
         """MLA-style causal attention over a *latent* cache (B, T_all, h, r).
 
@@ -180,7 +262,9 @@ class MiniGPT:
         """kv: per-layer inference caches [{pos, k, v}, ...] - when given,
         only the new tokens are processed and each cache is extended in
         place (no training cache). With kv_rank a cache stores the latent
-        (k Dk, v Dv)."""
+        (k Dk, v Dv) - or, after absorb(), the absorbed r-dim projections.
+        With pos='rope' positions are rotations, not embeddings, so the
+        cache survives the sliding window (truncated at ctx or window)."""
         p, B, T = self.params, idx.shape[0], idx.shape[1]
         if isinstance(kv, dict):          # single-layer callers pass one cache
             kv = [kv]
@@ -190,10 +274,17 @@ class MiniGPT:
             t_past = kv[0]["pos"]
         else:
             t_past = 0
-        assert t_past + T <= self.ctx
+        if self.pos != "rope":
+            assert t_past + T <= self.ctx
         dt = self.dtype
+        Dk, Dv = self._bases()
+        bound = self.window if self.window is not None else (
+            self.ctx if self.pos == "rope" else None)
 
-        x = p["tok_emb"][idx] + p["pos_emb"][t_past:t_past + T]   # (B, T, d)
+        if self.pos == "rope":
+            x = p["tok_emb"][idx]                              # (B, T, d)
+        else:
+            x = p["tok_emb"][idx] + p["pos_emb"][t_past:t_past + T]
         layers = []
         for i, kind in enumerate(self.attn_layers):
             xin = x
@@ -203,45 +294,77 @@ class MiniGPT:
             q = matmul_nt(x1.reshape(-1, self.d), p[f"Wq.{i}"]).reshape(B, T, self.h, self.dh)
             k = matmul_nt(x1.reshape(-1, self.d), p[f"Wk.{i}"]).reshape(B, T, self.h, self.dh)
             v = matmul_nt(x1.reshape(-1, self.d), p[f"Wv.{i}"]).reshape(B, T, self.h, self.dh)
+            if self.pos == "rope":
+                q = self._rope(q, t_past)
+                k = self._rope(k, t_past)
 
-            if kv is not None and self.kv_rank is not None:
-                ck = self._proj(k, self.Dk[i])
-                cv = self._proj(v, self.Dv[i])
+            mla_train = kv is None and self.kv_rank is not None
+            extra = {}
+            if kv is not None and self.kv_rank is not None \
+                    and self._absorbed is not None:
+                A, r = self._absorbed[i], self.kv_rank
+                ql = matmul_nt(x1.reshape(-1, self.d), A["Wq"]).reshape(B, T, self.h, r)
+                kl = matmul_nt(x1.reshape(-1, self.d), A["Wk"]).reshape(B, T, self.h, r)
+                vl = matmul_nt(x1.reshape(-1, self.d), A["Wv"]).reshape(B, T, self.h, r)
                 if t_past:
-                    ck = np.concatenate([kv[i]["k"], ck], axis=1)
-                    cv = np.concatenate([kv[i]["v"], cv], axis=1)
+                    kl = np.concatenate([kv[i]["k"], kl], axis=1)
+                    vl = np.concatenate([kv[i]["v"], vl], axis=1)
                 start = kv[i].get("start", 0)
-                if self.window is not None and ck.shape[1] > self.window:
-                    drop = ck.shape[1] - self.window
-                    ck, cv = ck[:, drop:], cv[:, drop:]
+                if bound is not None and kl.shape[1] > bound:
+                    drop = kl.shape[1] - bound
+                    kl, vl = kl[:, drop:], vl[:, drop:]
                     start += drop
-                kv[i]["k"], kv[i]["v"] = ck, cv
+                kv[i]["k"], kv[i]["v"] = kl, vl
                 kv[i]["pos"], kv[i]["start"] = t_past + T, start
-                concat, probs = self._attn_latent(q, ck, cv, self.Dk[i],
-                                                 self.Dv[i], t_past,
-                                                 window=self.window,
-                                                 start=start), None
+                concat, probs = self._attn(ql, kl, vl, t_past, keep_probs=False,
+                                           window=self.window, start=start)
+                attn = matmul_nt(concat.reshape(-1, self.h * r),
+                                 A["Wo"]).reshape(B, T, self.d)
             else:
-                if kv is not None and t_past:
-                    k = np.concatenate([kv[i]["k"], k], axis=1)
-                    v = np.concatenate([kv[i]["v"], v], axis=1)
-                start = kv[i].get("start", 0) if kv is not None else 0
-                if kv is not None and self.window is not None \
-                        and k.shape[1] > self.window:
-                    drop = k.shape[1] - self.window
-                    k, v = k[:, drop:], v[:, drop:]
-                    start += drop
-                if kind == "linear":
-                    concat, probs = _linear_attn(q, k, v), None
-                else:
-                    concat, probs = self._attn(q, k, v, t_past,
-                                              keep_probs=kv is None,
-                                              window=self.window, start=start)
-                if kv is not None:
-                    kv[i]["k"], kv[i]["v"] = k, v
+                if kv is not None and self.kv_rank is not None:
+                    ck = self._proj(k, Dk[i])
+                    cv = self._proj(v, Dv[i])
+                    if t_past:
+                        ck = np.concatenate([kv[i]["k"], ck], axis=1)
+                        cv = np.concatenate([kv[i]["v"], cv], axis=1)
+                    start = kv[i].get("start", 0)
+                    if bound is not None and ck.shape[1] > bound:
+                        drop = ck.shape[1] - bound
+                        ck, cv = ck[:, drop:], cv[:, drop:]
+                        start += drop
+                    kv[i]["k"], kv[i]["v"] = ck, cv
                     kv[i]["pos"], kv[i]["start"] = t_past + T, start
-
-            attn = matmul_nt(concat.reshape(-1, self.d), p[f"Wo.{i}"]).reshape(B, T, self.d)
+                    concat, probs = self._attn_latent(q, ck, cv, Dk[i], Dv[i],
+                                                      t_past, window=self.window,
+                                                      start=start), None
+                elif mla_train:
+                    ql = self._proj(q, Dk[i])
+                    kl = self._proj(k, Dk[i])
+                    vl = self._proj(v, Dv[i])
+                    out_l, probs = self._attn(ql, kl, vl, keep_probs=True)
+                    concat = self._unproj(out_l, Dv[i])
+                    extra = dict(mla=True, ql=ql, kl=kl, vl=vl, out_l=out_l)
+                else:
+                    if kv is not None and t_past:
+                        k = np.concatenate([kv[i]["k"], k], axis=1)
+                        v = np.concatenate([kv[i]["v"], v], axis=1)
+                    start = kv[i].get("start", 0) if kv is not None else 0
+                    if kv is not None and bound is not None \
+                            and k.shape[1] > bound:
+                        drop = k.shape[1] - bound
+                        k, v = k[:, drop:], v[:, drop:]
+                        start += drop
+                    if kind == "linear":
+                        concat, probs = _linear_attn(q, k, v), None
+                    else:
+                        concat, probs = self._attn(q, k, v, t_past,
+                                                  keep_probs=kv is None,
+                                                  window=self.window, start=start)
+                    if kv is not None:
+                        kv[i]["k"], kv[i]["v"] = k, v
+                        kv[i]["pos"], kv[i]["start"] = t_past + T, start
+                attn = matmul_nt(concat.reshape(-1, self.d),
+                                 p[f"Wo.{i}"]).reshape(B, T, self.d)
             x2 = x + attn
             x2n = layernorm(x2.reshape(-1, self.d), p[f"ln2_g.{i}"],
                             p[f"ln2_b.{i}"], self.eps)
@@ -255,7 +378,7 @@ class MiniGPT:
 
             layers.append(dict(x=xin, x1=x1, q=q, k=k, v=v, probs=probs,
                                concat=concat, attn=attn, x2=x2, x2n=x2n,
-                               ffn=ffn, pre=pre))
+                               ffn=ffn, pre=pre, **extra))
 
         x3n = layernorm(x.reshape(-1, self.d), p["lnf_g"], p["lnf_b"], self.eps)
         logits = matmul_nt(x3n, p["Wout"]) + p["bout"]   # (B*T, V)
@@ -288,7 +411,48 @@ class MiniGPT:
         g[f"Wo.{i}"] = matmul_nt(_contig(dattn.T), _contig(c["concat"].reshape(-1, d).T))
         dconcat = matmul_nt(dattn, _contig(p[f"Wo.{i}"].T)).reshape(B, T, self.h, self.dh)
 
-        if self.attn_layers[i] == "linear":
+        if c.get("mla"):
+            # latent attention during training: gradients through the
+            # projections, and the Dk/Dv bases themselves.
+            Dk, Dv = self._bases()
+            r = self.kv_rank
+            dout_l = self._proj(dconcat, Dv[i])               # (B, T, h, r)
+            ql, kl, vl = c["ql"], c["kl"], c["vl"]
+            dql = np.zeros((B, T, self.h, r), self.dtype)
+            dkl = np.zeros_like(dql)
+            dvl = np.zeros_like(dql)
+            for b in range(B):
+                for hh in range(self.h):
+                    pb = c["probs"][b, hh]
+                    do = dout_l[b, :, hh]
+                    dp = matmul_nt(do, vl[b, :, hh])           # dO . V^T
+                    ds = pb * (dp - (dp * pb).sum(-1, keepdims=True))
+                    ds = ds * self.scale
+                    dql[b, :, hh] = matmul_nt(ds, _contig(kl[b, :, hh].T))
+                    dkl[b, :, hh] = matmul_nt(_contig(ds.T), _contig(ql[b, :, hh].T))
+                    dvl[b, :, hh] = matmul_nt(_contig(pb.T), _contig(do.T))
+            gDk = np.zeros_like(Dk[i])
+            gDv = np.zeros_like(Dv[i])
+            dq = np.zeros((B, T, self.h, self.dh), self.dtype)
+            dk = np.zeros_like(dq)
+            dv = np.zeros_like(dq)
+            for hh in range(self.h):
+                Qh = c["q"][:, :, hh].reshape(-1, self.dh)
+                Kh = c["k"][:, :, hh].reshape(-1, self.dh)
+                Vh = c["v"][:, :, hh].reshape(-1, self.dh)
+                Dqh = dql[:, :, hh].reshape(-1, r)
+                Dkh_ = dkl[:, :, hh].reshape(-1, r)
+                Dvh_ = dvl[:, :, hh].reshape(-1, r)
+                gDk[hh] = _contig(Qh.T) @ Dqh + _contig(Kh.T) @ Dkh_
+                gDv[hh] = (_contig(Vh.T) @ Dvh_
+                           + _contig(dconcat[:, :, hh].reshape(-1, self.dh).T)
+                           @ c["out_l"][:, :, hh].reshape(-1, r))
+                dq[:, :, hh] = matmul_nt(Dqh, _contig(Dk[i, hh])).reshape(B, T, self.dh)
+                dk[:, :, hh] = matmul_nt(Dkh_, _contig(Dk[i, hh])).reshape(B, T, self.dh)
+                dv[:, :, hh] = matmul_nt(Dvh_, _contig(Dv[i, hh])).reshape(B, T, self.dh)
+            g.setdefault("Dk", np.zeros_like(self.params["Dk"]))[i] = gDk
+            g.setdefault("Dv", np.zeros_like(self.params["Dv"]))[i] = gDv
+        elif self.attn_layers[i] == "linear":
             dq, dk, dv = _linear_attn_backward(c["q"], c["k"], c["v"],
                                               c["concat"], dconcat)
         else:
@@ -305,6 +469,9 @@ class MiniGPT:
                     dq[b, :, hh] = matmul_nt(ds, _contig(c["k"][b, :, hh].T))
                     dk[b, :, hh] = matmul_nt(_contig(ds.T), _contig(c["q"][b, :, hh].T))
                     dv[b, :, hh] = matmul_nt(_contig(pb.T), _contig(do.T))
+            if self.pos == "rope":              # undo the rotation
+                dq = self._rope(dq, 0, inverse=True)
+                dk = self._rope(dk, 0, inverse=True)
         dqf, dkf, dvf = dq.reshape(-1, d), dk.reshape(-1, d), dv.reshape(-1, d)
         x1f = _contig(c["x1"].reshape(-1, d).T)
         g[f"Wq.{i}"] = matmul_nt(_contig(dqf.T), x1f)
@@ -358,8 +525,9 @@ class MiniGPT:
         dtok = np.zeros_like(p["tok_emb"])
         np.add.at(dtok, idx, dx.reshape(B, T, d))
         g["tok_emb"] = dtok
-        g["pos_emb"] = np.zeros_like(p["pos_emb"])
-        g["pos_emb"][:T] = dx.reshape(B, T, d).sum(0)
+        if "pos_emb" in p:
+            g["pos_emb"] = np.zeros_like(p["pos_emb"])
+            g["pos_emb"][:T] = dx.reshape(B, T, d).sum(0)
         for kk in p:
             g.setdefault(kk, np.zeros_like(p[kk]))
         return loss, g
@@ -374,8 +542,10 @@ class MiniGPT:
     def generate(self, seed_text, n_tokens=120, temperature=0.8, seed=0, use_cache=True):
         """Sample n_tokens chars over a sliding window of at most ctx tokens.
         With use_cache each step only processes the newest token against the
-        cached keys/values while the window still grows; once it slides,
-        absolute positions are stale and the prefix is recomputed per step."""
+        cached keys/values. Learned absolute position embeddings go stale
+        when the window slides, so the cache is dropped and the prefix
+        recomputed; with pos='rope' positions are rotations, so the cache
+        survives the slide (bounded at ctx or window) and stays exact."""
         assert self.chars is not None, "vocabulary unknown: set model.chars first"
         rng = np.random.default_rng(seed)
         idx = {ch: i for i, ch in enumerate(self.chars)}
@@ -390,10 +560,10 @@ class MiniGPT:
             out.append(self.chars[tok])
             hist.append(tok)
             if len(hist) > self.ctx:
-                # the window slid: cached keys carry absolute position
-                # embeddings that are now stale (fixed by RoPE, not here)
                 hist.pop(0)
-                kv = None
+                if self.pos != "rope":
+                    # stale absolute position embeddings: recompute instead
+                    kv = None
             if kv is not None:
                 logits = self._forward(np.asarray([[tok]]), kv=kv)[0][-1]
             else:
@@ -407,10 +577,12 @@ class MiniGPT:
                 "dtype": self.dtype.name,
                 "attn": "".join("s" if a == "softmax" else "l"
                                for a in self.attn_layers),
-                "kv_rank": self.kv_rank, "window": self.window}
+                "kv_rank": self.kv_rank, "window": self.window,
+                "pos": self.pos, "train_bases": self.train_bases}
 
     def save(self, path):
-        extra = {"Dk": self.Dk, "Dv": self.Dv} if self.kv_rank is not None else {}
+        extra = ({"Dk": self.Dk, "Dv": self.Dv}
+                 if self.kv_rank is not None and not self.train_bases else {})
         np.savez(path, config=np.array(json.dumps(self.config())),
                  vocab=np.array("".join(self.chars) if self.chars else ""),
                  **{"p_" + k: v for k, v in self.params.items()}, **extra)
@@ -424,8 +596,11 @@ class MiniGPT:
         for k in list(m.params):
             m.params[k] = np.array(z["p_" + k], dtype=m.dtype)
         if m.kv_rank is not None:
-            m.Dk = np.array(z["Dk"], dtype=m.dtype)
-            m.Dv = np.array(z["Dv"], dtype=m.dtype)
+            if m.train_bases:                 # Dk/Dv came back as params
+                m.Dk, m.Dv = m.params["Dk"], m.params["Dv"]
+            else:
+                m.Dk = np.array(z["Dk"], dtype=m.dtype)
+                m.Dv = np.array(z["Dv"], dtype=m.dtype)
         vocab = str(z["vocab"])
         m.chars = list(vocab) if vocab else None
         return m
@@ -451,8 +626,10 @@ class Adam:
             a = model.params[k]
             model.params[k] = self.flat[off:off + a.size].reshape(a.shape)
             off += a.size
+        model._absorbed = None               # params were re-viewed
 
     def step(self, grads):
+        self.model._absorbed = None          # weights move: absorbed stale
         self.t += 1
         g = np.concatenate([np.ravel(grads[k]) for k in self.keys]).astype(self.flat.dtype)
         c1 = 1 - self.b1 ** self.t

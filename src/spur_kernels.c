@@ -1458,3 +1458,55 @@ void spur_matmul_nt_gelu_f32_train(const float* A,const float* B,
         }
     }
 }
+
+/* ================= Linear attention O(N) (prefix-scan kernel) =============
+   Per head, rows q,k,v (hd each) laid out (B,T,H,hd) contiguous:
+     S_i = sum_{j<=i} k_j v_j^T,  z_i = sum_{j<=i} k_j
+     O_i = (S_i . q_i) / (q_i . z_i + eps)
+   normalize=1 L2-normalizes q and k per row first (cosine form). One pass,
+   O(T hd^2) per head, no T x T matrix. hd <= 64 (state on the stack). */
+void spur_linear_attn_f32(const float* q,const float* k,const float* v,
+                          float* out,long long B,long long T,long long H,
+                          long long hd,float eps,int normalize){
+    if(hd>64) return;
+    const long long stride_t=H*hd, stride_b=T*stride_t;
+    #pragma omp parallel for schedule(static) if(B*H>1)
+    for(long long bh=0;bh<B*H;bh++){
+        const long long b=bh/H, h=bh%H;
+        const float* qb=q+b*stride_b+h*hd;
+        const float* kb=k+b*stride_b+h*hd;
+        const float* vb=v+b*stride_b+h*hd;
+        float* ob=out+b*stride_b+h*hd;
+        float S[64*64], z[64], qn[64], kn[64];
+        for(long long i=0;i<hd*hd;i++) S[i]=0.0f;
+        for(long long i=0;i<hd;i++) z[i]=0.0f;
+        for(long long t=0;t<T;t++){
+            const float* qt=qb+t*stride_t;
+            const float* kt=kb+t*stride_t;
+            const float* vt=vb+t*stride_t;
+            float* ot=ob+t*stride_t;
+            if(normalize){
+                float sq=0.0f, sk=0.0f;
+                for(long long i=0;i<hd;i++){ sq+=qt[i]*qt[i]; sk+=kt[i]*kt[i]; }
+                sq=1.0f/(sqrtf(sq)+1e-12f); sk=1.0f/(sqrtf(sk)+1e-12f);
+                for(long long i=0;i<hd;i++){ qn[i]=qt[i]*sq; kn[i]=kt[i]*sk; }
+            } else {
+                for(long long i=0;i<hd;i++){ qn[i]=qt[i]; kn[i]=kt[i]; }
+            }
+            for(long long j=0;j<hd;j++){
+                const float kj=kn[j];
+                z[j]+=kj;
+                float* Sj=S+j*hd;
+                for(long long c=0;c<hd;c++) Sj[c]+=kj*vt[c];
+            }
+            float den=eps;
+            for(long long j=0;j<hd;j++) den+=qn[j]*z[j];
+            const float inv=1.0f/den;
+            for(long long c=0;c<hd;c++){
+                float acc=0.0f;
+                for(long long j=0;j<hd;j++) acc+=S[j*hd+c]*qn[j];
+                ot[c]=acc*inv;
+            }
+        }
+    }
+}

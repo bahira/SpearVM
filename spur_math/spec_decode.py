@@ -29,6 +29,27 @@ def greedy(model, seed_text, n_tokens):
     return out
 
 
+def greedy_cached(model, seed_text, n_tokens):
+    """Plain greedy decoding WITH the KV cache (the fair baseline for
+    speculative decoding, which also uses the cache). Learned absolute
+    embeddings go stale when the window slides; this prototype stays inside
+    ctx (the caller's assert)."""
+    idx = {ch: i for i, ch in enumerate(model.chars)}
+    hist = [idx.get(ch, 0) for ch in seed_text[-model.ctx:]] or [0]
+    kv = [{"pos": 0, "k": None, "v": None, "start": 0}
+          for _ in model.attn_layers]
+    logits = model._forward(np.asarray([hist]), kv=kv)[0][-1]
+    out = []
+    for _ in range(n_tokens):
+        if len(hist) >= model.ctx:
+            break
+        tok = _argmax(logits)
+        out.append(tok)
+        hist.append(tok)
+        logits = model._forward(np.asarray([[tok]]), kv=kv)[0][-1]
+    return out
+
+
 def spec_greedy(target, draft, seed_text, n_tokens, K=4):
     """Greedy speculative decoding. Returns (tokens, stats).
 

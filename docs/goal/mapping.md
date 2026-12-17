@@ -109,11 +109,15 @@ cited); "partial" means an ingredient exists; "missing" means nothing does.
 
 ## Summary
 
-The missing bricks that unlock the most combos, in dependency order:
+The four bricks that unlocked the combos are implemented and CI-verified:
 1. a linear-attention operator (MiniMax lightning + speararchitecture S5),
-2. exponent-bucket exact accumulation (kernel-forge K8) - tiny, useful for
-   every benchmark,
-3. speculative decoding via draft heads (DeepSeek MTP repurposed),
-4. a local-window attention built on the KV-cache offset mask (PHOTON).
+2. exponent-bucket exact accumulation (kernel-forge K8),
+3. speculative decoding via a draft model (DeepSeek MTP repurposed),
+4. local-window attention on a truncated KV cache (PHOTON-lite).
 
-Pending: superspear rows once its survey lands.
+The follow-up round added RoPE (sliding-window cache), trained MLA bases +
+absorbed inference, a fused linear-attention C kernel, the algebraic
+activation family with centered-interval certificates, the GELU certificate,
+orthonormal FWHT, certified tier pruning (xeno) and the PHOTON full
+hierarchy (chunk encoder, converter, local decoder, 3 losses). All 7
+surveys are complete, superspear included.

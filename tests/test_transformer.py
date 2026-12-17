@@ -41,6 +41,74 @@ def test_gradcheck_f64_windowed():
     _fd_gradcheck(m, rng.integers(0, 7, (2, 6)), rng.integers(0, 7, (2, 6)))
 
 
+def test_gradcheck_f64_rope():
+    rng = np.random.default_rng(0)
+    m = MiniGPT(vocab=7, ctx=5, d=8, heads=2, hidden=9, seed=1, dtype=np.float64,
+                pos="rope")
+    _fd_gradcheck(m, rng.integers(0, 7, (3, 5)), rng.integers(0, 7, (3, 5)))
+
+
+def test_rope_sliding_cache_matches_full_recompute():
+    """RoPE positions are rotations: the cache survives the ctx slide, stays
+    bounded (at ctx, or at window) and matches a full forward on the sliding
+    window - the limitation C1/C5 had with learned absolute embeddings."""
+    rng = np.random.default_rng(4)
+    seq = rng.integers(0, 9, 16)
+    for window in (None, 4):
+        m = MiniGPT(vocab=9, ctx=8, d=8, heads=2, hidden=12, seed=5,
+                    dtype=np.float64, pos="rope", window=window)
+        kv = {"pos": 0, "k": None, "v": None}
+        m._forward(seq[None, :8], kv=kv)
+        hist = seq[:8]
+        for t in range(8, 16):
+            logits = m._forward(seq[None, t:t + 1], kv=kv)[0][-1]
+            hist = np.concatenate([hist[1:], seq[t:t + 1]])
+            full = m._forward(hist[None])[0][-1]
+            np.testing.assert_allclose(logits, full, atol=1e-10)
+        assert kv["k"].shape[1] == (window or 8)    # the cache is bounded
+        assert kv["pos"] == 16
+
+
+def test_gradcheck_f64_mla_trained_bases():
+    rng = np.random.default_rng(0)
+    m = MiniGPT(vocab=7, ctx=5, d=8, heads=2, hidden=9, seed=1, dtype=np.float64,
+                kv_rank=2, train_bases=True)
+    _fd_gradcheck(m, rng.integers(0, 7, (2, 5)), rng.integers(0, 7, (2, 5)))
+
+
+def test_mla_training_forward_matches_latent_inference():
+    """With kv_rank the training forward runs the latent path: it must equal
+    the incremental latent-cache decode (same weights, same rank)."""
+    rng = np.random.default_rng(0)
+    idx = rng.integers(0, 9, (1, 6))
+    m = MiniGPT(vocab=9, ctx=6, d=8, heads=2, hidden=12, seed=3,
+                dtype=np.float64, kv_rank=2)
+    full = m._forward(idx)[0]
+    kv = {"pos": 0, "k": None, "v": None}
+    inc = np.concatenate([m._forward(idx[:, t:t + 1], kv=kv)[0]
+                          for t in range(6)], 0)
+    np.testing.assert_allclose(full, inc, atol=1e-12)
+
+
+def test_mla_absorbed_decode_matches_latent():
+    """The absorbed weights (down-projected Wq/Wk/Wv, up-projected Wo) give
+    the same logits as the explicit latent path, at full and half rank."""
+    rng = np.random.default_rng(0)
+    idx = rng.integers(0, 9, (2, 8))
+    for rank in (4, 2):
+        m = MiniGPT(vocab=9, ctx=8, d=8, heads=2, hidden=12, seed=3,
+                    dtype=np.float64, kv_rank=rank)
+
+        def run(model):
+            kv = {"pos": 0, "k": None, "v": None}
+            return np.stack([model._forward(idx[:, t:t + 1], kv=kv)[0]
+                             for t in range(8)], 1)
+
+        plain = run(m)
+        m.absorb()
+        np.testing.assert_allclose(run(m), plain, atol=1e-12)
+
+
 def test_window_one_attends_only_to_itself():
     rng = np.random.default_rng(1)
     m = MiniGPT(vocab=9, ctx=6, d=8, heads=2, hidden=12, seed=0,
