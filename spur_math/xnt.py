@@ -87,7 +87,8 @@ def _default_bf16_decoder():
             from xeno_py import v7             # installed wheel
     except ImportError:
         return None
-    return lambda payload, offsets, n: v7.decompress_bf16(payload, offsets, n)
+    return lambda payload, offsets, n: v7.decompress_bf16(
+        np.frombuffer(payload, np.uint8), np.frombuffer(offsets, np.uint8), n)
 
 
 def load_xnt(path, mmap=True, verify=False, bf16_decoder=None):

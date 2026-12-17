@@ -1747,3 +1747,67 @@ int spur_kulisch_sum_f32(const float* x,long long n,double* out){
     *out=total;
     return (nan_seen||pos_inf||neg_inf)?2:(exact?0:1);
 }
+
+/* ================= BF16 conversions (AVX2, no avx512_bf16) ===============
+   bf16 is the top 16 bits of f32: widening is exact, narrowing rounds to
+   nearest even - the same rule as xeno_py.bf16.f32_to_bf16
+   ((u + 0x7FFF + ((u >> 16) & 1)) >> 16). */
+void spur_bf16_to_f32(const unsigned short* x,float* out,long long n){
+    long long i=0;
+    for(;i+8<=n;i+=8){
+        __m128i v=_mm_loadu_si128((const __m128i*)(const void*)(x+i));
+        _mm256_storeu_ps(out+i,_mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(v),16)));
+    }
+    for(;i<n;i++){ unsigned int b=((unsigned int)x[i])<<16; memcpy(&out[i],&b,4); }
+}
+
+void spur_f32_to_bf16(const float* x,unsigned short* out,long long n){
+    long long i=0;
+    const __m256i one=_mm256_set1_epi32(1), half=_mm256_set1_epi32(0x7FFF);
+    for(;i+8<=n;i+=8){
+        __m256i u=_mm256_castps_si256(_mm256_loadu_ps(x+i));
+        __m256i lsb=_mm256_and_si256(_mm256_srli_epi32(u,16),one);
+        __m256i r=_mm256_add_epi32(u,_mm256_add_epi32(half,lsb));
+        r=_mm256_srli_epi32(r,16);
+        __m128i p=_mm_packus_epi32(_mm256_castsi256_si128(r),
+                                  _mm256_extracti128_si256(r,1));
+        _mm_storeu_si128((__m128i*)(void*)(out+i),p);
+    }
+    for(;i<n;i++){
+        unsigned int u; memcpy(&u,&x[i],4);
+        out[i]=(unsigned short)((u+0x7FFFu+((u>>16)&1u))>>16);
+    }
+}
+
+/* ============ BF16-activation GEMV backward (f32 grads) ==================
+   Forward: y = W bf16(x), W m x n, x bf16 (u16). Given dy:
+     dx = W^T dy          (n)
+     dW += dy (x) bf16(x)^T  (m x n, accumulated: the caller zeroes it)
+   The activation gradient is exact f32; storing dx as bf16 is the caller's
+   rounding choice (spur_f32_to_bf16). */
+void spur_gemv_bf16a_f32w_backward(const float* dy,const unsigned short* x,
+                                  const float* W,float* dx,float* dW,
+                                  long long m,long long n){
+    for(long long j=0;j<n;j++) dx[j]=0.0f;
+    for(long long i=0;i<m;i++){
+        const float g=dy[i];
+        const float* wr=W+i*n;
+        float* dr=dW+i*n;
+        __m256 vg=_mm256_set1_ps(g);
+        long long j=0;
+        for(;j+8<=n;j+=8){
+            __m128i x16=_mm_loadu_si128((const __m128i*)(const void*)(x+j));
+            __m256 xf=_mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(x16),16));
+            _mm256_storeu_ps(dr+j,_mm256_fmadd_ps(vg,xf,_mm256_loadu_ps(dr+j)));
+            _mm256_storeu_ps(dx+j,_mm256_fmadd_ps(vg,_mm256_loadu_ps(wr+j),
+                                                _mm256_loadu_ps(dx+j)));
+        }
+        for(;j<n;j++){
+            unsigned int bits=((unsigned int)x[j])<<16; float xf; memcpy(&xf,&bits,4);
+            dr[j]+=g*xf;
+            dx[j]+=g*wr[j];
+        }
+    }
+}

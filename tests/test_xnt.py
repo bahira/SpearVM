@@ -82,6 +82,61 @@ def test_xnt_sha256_matches_xeno_digest(tmp_path):
     assert e["raw_len"] == e["stored_len"] == e["data_len"] == a.nbytes
 
 
+def test_xnt_bf16_entry_decoder_hook(tmp_path):
+    """A bf16 entry is decoded through an injected decoder, or refused by name."""
+    import json
+    import struct
+    bits = np.arange(8, dtype=np.uint16)
+    e = {"name": "w", "dtype": "bfloat16", "shape": [8], "raw_len": 16,
+         "sha256": "0", "method": "bf16", "n": 8, "payload_len": 2,
+         "off_len": 2, "offset": 0, "stored_len": 4}
+    hdr = json.dumps({"shard": "s", "entries": [e]}).encode()
+    p = tmp_path / "b.xnt"
+    p.write_bytes(b"XNT1" + struct.pack("<I", len(hdr)) + hdr + b"pp" + b"oo")
+    calls = []
+
+    def dec(payload, offsets, n):
+        calls.append((payload, offsets, n))
+        return bits
+    arrays, _ = load_xnt(p, bf16_decoder=dec)
+    assert calls == [(b"pp", b"oo", 8)]
+    np.testing.assert_array_equal(arrays["w"], bits)
+    with pytest.raises(ValueError, match="bf16"):
+        load_xnt(p)                 # no decoder and no xeno_py on the path
+
+
+@pytest.mark.skipif(not os.path.isdir(XENO), reason="xeno repo not present")
+def test_xnt_bf16_roundtrip_with_xeno_codec(tmp_path):
+    """Local only (CI has no xeno_py): the real v7 codec through our container."""
+    import sys
+    sys.path.insert(0, XENO)
+    try:
+        from xeno_py.xeno_py import v7
+    except ImportError:
+        pytest.skip("xeno_py native codec not available")
+    finally:
+        sys.path.remove(XENO)
+    w = np.random.default_rng(0).integers(0, 65536, 512, dtype=np.uint32
+                                         ).astype(np.uint16)
+    payload, off = v7.compress_bf16(w)
+    payload, off = bytes(payload), bytes(off)
+    back = v7.decompress_bf16(np.frombuffer(payload, np.uint8),
+                             np.frombuffer(off, np.uint8), w.size)
+    np.testing.assert_array_equal(back, w)      # the reference codec roundtrips
+    n = int(w.size)
+    e = {"name": "w", "dtype": "bfloat16", "shape": [n], "raw_len": 2 * n,
+         "sha256": "0", "method": "bf16", "n": n, "payload_len": len(payload),
+         "off_len": len(off), "offset": 0,
+         "stored_len": len(payload) + len(off)}
+    import json
+    import struct
+    hdr = json.dumps({"shard": "s", "entries": [e]}).encode()
+    p = tmp_path / "x.xnt"
+    p.write_bytes(b"XNT1" + struct.pack("<I", len(hdr)) + hdr + payload + off)
+    arrays, _ = load_xnt(p)          # the default xeno_py decoder
+    np.testing.assert_array_equal(arrays["w"], w)
+
+
 @pytest.mark.skipif(not os.path.isdir(XENO), reason="xeno repo not present")
 def test_xnt_read_by_xeno_reader(tmp_path):
     """Cross-check: xeno's own qwen4_xnt reader opens our shard."""

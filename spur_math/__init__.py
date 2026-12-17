@@ -583,9 +583,9 @@ _kulisch.restype = ctypes.c_int
 
 
 def bf16_widen(x):
-    """uint16 bf16 bit patterns -> float32 exactly (the low 16 bits are zero)."""
-    x = np.ascontiguousarray(x, dtype=np.uint16)
-    return (x.astype(np.uint32) << 16).view(np.float32)
+    """uint16 bf16 bit patterns -> float32 exactly (low 16 bits are zero)."""
+    x = np.asarray(x)
+    return bf16_to_f32(np.ascontiguousarray(x, np.uint16).ravel()).reshape(x.shape)
 
 
 def gemv_bf16a_f32w(x, w):
@@ -612,3 +612,53 @@ def kulisch_sum(x):
     st = _kulisch(x.ctypes.data_as(_PF), ctypes.c_longlong(x.size),
                   ctypes.byref(out))
     return out.value, st == 0
+
+
+_bf16_to_f32 = _dll.spur_bf16_to_f32
+_bf16_to_f32.argtypes = [ctypes.POINTER(ctypes.c_uint16), _PF, ctypes.c_longlong]
+_bf16_to_f32.restype = None
+_f32_to_bf16 = _dll.spur_f32_to_bf16
+_f32_to_bf16.argtypes = [_PF, ctypes.POINTER(ctypes.c_uint16), ctypes.c_longlong]
+_f32_to_bf16.restype = None
+_bf16_gemv_bwd = _dll.spur_gemv_bf16a_f32w_backward
+_bf16_gemv_bwd.argtypes = [_PF, ctypes.POINTER(ctypes.c_uint16), _PF, _PF, _PF,
+                          ctypes.c_longlong, ctypes.c_longlong]
+_bf16_gemv_bwd.restype = None
+
+
+def bf16_to_f32(bits):
+    """bf16 bit patterns -> float32, exact widening in the C kernel."""
+    bits = np.ascontiguousarray(bits, dtype=np.uint16).ravel()
+    out = np.empty(bits.size, np.float32)
+    _bf16_to_f32(bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                 out.ctypes.data_as(_PF), ctypes.c_longlong(bits.size))
+    return out
+
+
+def f32_to_bf16(x):
+    """float32 -> bf16 bit patterns (round to nearest even), C kernel."""
+    x = np.ascontiguousarray(x, dtype=np.float32).ravel()
+    out = np.empty(x.size, np.uint16)
+    _f32_to_bf16(x.ctypes.data_as(_PF),
+                 out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                 ctypes.c_longlong(x.size))
+    return out
+
+
+def gemv_bf16a_f32w_backward(dy, x, w):
+    """Gradients of gemv_bf16a_f32w (y = w @ bf16(x)) -> (dx (n,), dW (m, n)),
+    both float32; dW is accumulated from zero."""
+    dy = np.ascontiguousarray(dy, dtype=np.float32).ravel()
+    x = np.ascontiguousarray(x, dtype=np.uint16).ravel()
+    w = np.ascontiguousarray(w, dtype=np.float32)
+    m, n = w.shape
+    if dy.size != m or x.size != n:
+        raise ValueError("gemv_bf16a_f32w_backward: shape mismatch")
+    dx = np.empty(n, np.float32)
+    dw = np.zeros((m, n), np.float32)
+    _bf16_gemv_bwd(dy.ctypes.data_as(_PF),
+                   x.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                   w.ctypes.data_as(_PF), dx.ctypes.data_as(_PF),
+                   dw.ctypes.data_as(_PF), ctypes.c_longlong(m),
+                   ctypes.c_longlong(n))
+    return dx, dw
