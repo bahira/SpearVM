@@ -20,6 +20,8 @@ import numpy as np
 
 from spur_math.gguf import read_gguf
 from spur_math.gguf_sidecar import pack, unpack
+from spur_math.safetensors import load_safetensors, save_safetensors
+from spur_math.xnt import load_xnt, save_xnt
 
 _N = 32
 _PROMPT = "The capital of France is"
@@ -47,6 +49,14 @@ def _gen_tail(text):
     return "\n".join(l for l in tail.splitlines() if not _NOISE.search(l))
 
 
+def _same(a, b):
+    """Exact tensor-by-tensor equality (dtype, shape, values)."""
+    assert set(a) == set(b), set(a) ^ set(b)
+    for k, v in a.items():
+        assert b[k].dtype == v.dtype and b[k].shape == v.shape, k
+        assert np.array_equal(np.asarray(b[k]), v), k
+
+
 gguf = sys.argv[1]
 cli = sys.argv[2] if len(sys.argv) > 2 else None
 st = pack(gguf)
@@ -64,6 +74,20 @@ with tempfile.TemporaryDirectory() as d:
         n = sum(int(np.prod(t.shape)) for t in tens.values())
         sw = sum(float(np.abs(t).sum()) for t in tens.values())
         print(f"read_gguf: {len(tens)} tensors, {n} elements, sum|w| {sw:.3f}")
+        st_path = os.path.join(d, "model.safetensors")
+        save_safetensors(st_path, tens, metadata={"source": os.path.basename(gguf)})
+        back, st_meta = load_safetensors(st_path)
+        assert st_meta["source"] == os.path.basename(gguf)
+        _same(tens, back)
+        print(f"safetensors: {os.path.getsize(st_path)} B, "
+              f"{len(back)} tensors round-trip exact")
+        xnt_path = os.path.join(d, "model.xnt")
+        save_xnt(xnt_path, tens, shard="qwen")
+        back2, shard = load_xnt(xnt_path, verify=True)
+        assert shard == "qwen"
+        _same(tens, back2)
+        print(f"xnt: {os.path.getsize(xnt_path)} B, "
+              f"{len(back2)} tensors round-trip exact (sha256 verified)")
     except ValueError as exc:
         print(f"read_gguf refused: {exc}")
     if cli:
