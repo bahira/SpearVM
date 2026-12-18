@@ -107,6 +107,10 @@ jobs:
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_attn.py
 
+      - name: XL pilot bench (xeno-lang attention vs SpearVM)
+        working-directory: branch
+        run: PYTHONPATH=. python examples/bench_xl.py
+
       - name: BPE tokenizer bench
         working-directory: branch
         run: PYTHONPATH=. python examples/bench_tokenizer.py

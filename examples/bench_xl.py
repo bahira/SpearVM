@@ -1,0 +1,95 @@
+"""XL pilot bench: xeno-lang's attention_f32 (compiled to C99 by xlc) against
+SpearVM's fused C attention.
+
+    python examples/bench_xl.py
+
+Compiles src/xl/attention_xl.c with gcc, checks parity against a float64 numpy
+reference and spur_attn_f32, then times both (median of 15 runs). Skipped with
+a message when gcc is absent.
+"""
+import ctypes
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+import time
+
+import numpy as np
+
+from spur_math import attn_kernel
+
+_XL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "src", "xl")
+_HEADS, _SEQ, _DH = 4, 128, 64
+_SCALE = 0.125
+
+
+def reference(q, k, v):
+    """Causal softmax attention in float64, the mathematical definition."""
+    s = np.einsum("hjd,hkd->hjk", q.astype(np.float64),
+                  k.astype(np.float64)) * _SCALE
+    s = np.where(np.triu(np.ones((_SEQ, _SEQ), bool), 1), -np.inf, s)
+    s -= s.max(axis=2, keepdims=True)
+    p = np.exp(s)
+    p /= p.sum(axis=2, keepdims=True)
+    return (p @ v.astype(np.float64)).astype(np.float32)
+
+
+def compile_xl():
+    ext = "dll" if platform.system() == "Windows" else "so"
+    lib = os.path.join(tempfile.mkdtemp(), f"xl_attention.{ext}")
+    subprocess.check_call(
+        ["gcc", "-O3", "-mavx2", "-mfma", "-shared", "-I", _XL_DIR,
+         "-o", lib, os.path.join(_XL_DIR, "attention_xl.c"), "-lm"])
+    dll = ctypes.CDLL(lib)
+    fn = dll.xl_attention_f32
+    vp = ctypes.POINTER(ctypes.c_float)
+    fn.argtypes = [vp] * 4
+    fn.restype = None
+
+    def run(q, k, v):
+        out = np.empty((_HEADS, _SEQ, _DH), np.float32)
+        q, k, v = (np.ascontiguousarray(x, np.float32) for x in (q, k, v))
+        fn(out.ctypes.data_as(vp), q.ctypes.data_as(vp),
+           k.ctypes.data_as(vp), v.ctypes.data_as(vp))
+        return out
+    return run
+
+
+def median_ns(fn, reps=15):
+    ts = []
+    for _ in range(reps):
+        t = time.perf_counter_ns()
+        fn()
+        ts.append(time.perf_counter_ns() - t)
+    return float(np.median(ts))
+
+
+def main():
+    if shutil.which("gcc") is None:
+        print("gcc absent: XL bench skipped")
+        return
+    rng = np.random.default_rng(0)
+    q, k, v = (rng.standard_normal((_HEADS, _SEQ, _DH)).astype(np.float32)
+               for _ in range(3))
+    xl = compile_xl()
+    got = xl(q, k, v)
+    ref = reference(q, k, v)
+    # XL is (H,S,D); our kernel is (B,T,H,dh)
+    qt, kt, vt = (x.transpose(1, 0, 2)[None] for x in (q, k, v))
+    ours, _ = attn_kernel(qt, kt, vt, scale=_SCALE)
+    ours = ours[0].transpose(1, 0, 2)        # (T,H,dh) -> XL's (H,T,dh)
+    e_ref = float(np.abs(got - ref).max())
+    e_sp = float(np.abs(got - ours).max())
+    print(f"parity {_HEADS}x{_SEQ}x{_DH}: max|XL - numpy64| {e_ref:.3e}  "
+          f"max|XL - spur_attn_f32| {e_sp:.3e}")
+    assert e_ref < 1e-5 and e_sp < 1e-5, "XL attention diverges"
+    t_xl = median_ns(lambda: xl(q, k, v))
+    t_sp = median_ns(lambda: attn_kernel(qt, kt, vt, scale=_SCALE))
+    print(f"timing: XL {t_xl / 1e6:.3f} ms  SpearVM {t_sp / 1e6:.3f} ms  "
+          f"(XL/SpearVM {t_xl / t_sp:.2f}x)")
+
+
+if __name__ == "__main__":
+    main()

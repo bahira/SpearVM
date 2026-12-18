@@ -11,7 +11,6 @@ import os
 import platform
 import shutil
 import subprocess
-import time
 
 import numpy as np
 import pytest
@@ -86,21 +85,3 @@ def test_xl_attention_matches_spear_attention(xl_attention):
     k2[:, 64:] += 5.0
     np.testing.assert_array_equal(xl_attention(q, k2, v)[:, :64],
                                   xl_attention(q, k, v)[:, :64])
-
-
-def _median_ns(fn, reps=15):
-    ts = []
-    for _ in range(reps):
-        t = time.perf_counter_ns()
-        fn()
-        ts.append(time.perf_counter_ns() - t)
-    return float(np.median(ts))
-
-
-def test_xl_vs_spear_timing(xl_attention):
-    q, k, v = _inputs(2)
-    qt, kt, vt = (x.transpose(1, 0, 2)[None] for x in (q, k, v))
-    t_xl = _median_ns(lambda: xl_attention(q, k, v))
-    t_sp = _median_ns(lambda: attn_kernel(qt, kt, vt, scale=_SCALE))
-    print(f"\nattention 4x128x64: XL {t_xl / 1e6:.3f} ms  "
-          f"SpearVM {t_sp / 1e6:.3f} ms  (XL/SpearVM {t_xl / t_sp:.2f}x)")
