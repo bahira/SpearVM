@@ -13,9 +13,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bahira/superspear
-          path: ../superspear
+          path: superspear
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Vendored header must match superspear's
-        run: python tools/champions_sync.py --superspear ../superspear --strict
+        run: |
+          python tools/champions_sync.py --superspear superspear --strict
+          python tools/gen_hall_of_fame.py --superspear superspear --check

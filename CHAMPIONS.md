@@ -80,3 +80,6 @@ le rend plus précis que la forme SpearVM [3/2] sans sacrifier la vitesse.
 > de `gelu_erf` vs `gelu_quintic` est dans le bruit (−17 % à +21 % selon le
 > run, moyenne ≈ 0) à l'échelle batch ; à taille cache, surcoût médian ~20 %.
 > Le gain de précision ×850 est donc quasi-gratuit en débit best-case.
+## Hall of fame complet
+
+Les 92 champions de superspear (formule, métrique, coût) : [docs/HALL_OF_FAME.md](docs/HALL_OF_FAME.md), généré automatiquement. Version C99 : `include/spear_champions.h`.
