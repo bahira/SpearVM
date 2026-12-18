@@ -99,7 +99,7 @@ def main():
     # control: the same kernel at dh=32 (the shape bench_attn times), in the
     # same window as dh=64, so a uniformly slow runner is distinguishable
     # from a slow dh=64 path
-    q2, k2, v2 = (np.ascontiguousarray(x.transpose(1, 0, 2)[..., :32])
+    q2, k2, v2 = (np.ascontiguousarray(x.transpose(1, 0, 2)[None, ..., :32])
                  for x in (q, k, v))
     t32, t64 = interleaved_median(
         lambda: attn_kernel(q2, k2, v2, scale=_SCALE),
