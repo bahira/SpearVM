@@ -96,6 +96,17 @@ def main():
     print(f"timing: XL {t_xl / 1e6:.3f} ms ({flops / t_xl:.1f} GFLOP/s)  "
           f"SpearVM {t_sp / 1e6:.3f} ms ({flops / t_sp:.1f} GFLOP/s)  "
           f"(XL/SpearVM {t_xl / t_sp:.2f}x)")
+    # control: the same kernel at dh=32 (the shape bench_attn times), in the
+    # same window as dh=64, so a uniformly slow runner is distinguishable
+    # from a slow dh=64 path
+    q2, k2, v2 = (np.ascontiguousarray(x.transpose(1, 0, 2)[..., :32])
+                 for x in (q, k, v))
+    t32, t64 = interleaved_median(
+        lambda: attn_kernel(q2, k2, v2, scale=_SCALE),
+        lambda: attn_kernel(qt, kt, vt, scale=_SCALE))
+    f32 = 2 * _HEADS * _SEQ * _SEQ * 32
+    print(f"control: SpearVM dh=32 {t32 / 1e6:.3f} ms ({f32 / t32:.1f} GFLOP/s)"
+          f"  dh=64 {t64 / 1e6:.3f} ms ({flops / t64:.1f} GFLOP/s)")
 
 
 if __name__ == "__main__":
