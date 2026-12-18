@@ -92,10 +92,24 @@ def main():
     assert e_ref < 1e-5 and e_sp < 1e-5, "XL attention diverges"
     t_xl, t_sp = interleaved_median(lambda: xl(q, k, v),
                                     lambda: attn_kernel(qt, kt, vt, scale=_SCALE))
+    # the same SpearVM call twice in a row: the first pays the OpenMP thread
+    # wake-up after XL's 1.6 ms gap, the second runs on a hot pool
+    cold, hot = [], []
+    for _ in range(15):
+        t = time.perf_counter_ns()
+        attn_kernel(qt, kt, vt, scale=_SCALE)
+        cold.append(time.perf_counter_ns() - t)
+        t = time.perf_counter_ns()
+        attn_kernel(qt, kt, vt, scale=_SCALE)
+        hot.append(time.perf_counter_ns() - t)
+    t_cold, t_hot = float(np.median(cold)), float(np.median(hot))
     flops = 2 * _HEADS * _SEQ * _SEQ * _DH
     print(f"timing: XL {t_xl / 1e6:.3f} ms ({flops / t_xl:.1f} GFLOP/s)  "
           f"SpearVM {t_sp / 1e6:.3f} ms ({flops / t_sp:.1f} GFLOP/s)  "
           f"(XL/SpearVM {t_xl / t_sp:.2f}x)")
+    print(f"SpearVM cold (after XL) {t_cold / 1e6:.3f} ms ({flops / t_cold:.1f} "
+          f"GFLOP/s)  hot (back to back) {t_hot / 1e6:.3f} ms "
+          f"({flops / t_hot:.1f} GFLOP/s)")
     # control: the same kernel at dh=32 (the shape bench_attn times), in the
     # same window as dh=64, so a uniformly slow runner is distinguishable
     # from a slow dh=64 path

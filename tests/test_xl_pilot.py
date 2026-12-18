@@ -4,7 +4,8 @@ src/xl/attention.xl is the kernel (verbatim from xeno-lang's bench, MIT);
 src/xl/attention_xl.c is its generated C99 (`python xlc.py attention.xl -o
 attention_xl.c`). This test compiles the generated C with gcc, loads it, and
 checks it against a numpy reference and SpearVM's own fused C attention
-(spur_attn_f32), then times both. Skipped without gcc.
+(spur_attn_f32); the timing comparison lives in examples/bench_xl.py.
+Skipped without gcc.
 """
 import ctypes
 import os
