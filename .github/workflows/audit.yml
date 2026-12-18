@@ -109,7 +109,9 @@ jobs:
 
       - name: XL pilot bench (xeno-lang attention vs SpearVM)
         working-directory: branch
-        run: PYTHONPATH=. python examples/bench_xl.py
+        run: |
+          PYTHONPATH=. python examples/bench_xl.py
+          OMP_WAIT_POLICY=ACTIVE PYTHONPATH=. python examples/bench_xl.py
 
       - name: BPE tokenizer bench
         working-directory: branch
