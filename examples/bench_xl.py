@@ -57,13 +57,18 @@ def compile_xl():
     return run
 
 
-def median_ns(fn, reps=15):
-    ts = []
+def interleaved_median(fa, fb, reps=15):
+    """Time fa and fb alternately in the same window so runner noise hits
+    both equally; return (median fa ns, median fb ns)."""
+    ta, tb = [], []
     for _ in range(reps):
         t = time.perf_counter_ns()
-        fn()
-        ts.append(time.perf_counter_ns() - t)
-    return float(np.median(ts))
+        fa()
+        ta.append(time.perf_counter_ns() - t)
+        t = time.perf_counter_ns()
+        fb()
+        tb.append(time.perf_counter_ns() - t)
+    return float(np.median(ta)), float(np.median(tb))
 
 
 def main():
@@ -85,9 +90,11 @@ def main():
     print(f"parity {_HEADS}x{_SEQ}x{_DH}: max|XL - numpy64| {e_ref:.3e}  "
           f"max|XL - spur_attn_f32| {e_sp:.3e}")
     assert e_ref < 1e-5 and e_sp < 1e-5, "XL attention diverges"
-    t_xl = median_ns(lambda: xl(q, k, v))
-    t_sp = median_ns(lambda: attn_kernel(qt, kt, vt, scale=_SCALE))
-    print(f"timing: XL {t_xl / 1e6:.3f} ms  SpearVM {t_sp / 1e6:.3f} ms  "
+    t_xl, t_sp = interleaved_median(lambda: xl(q, k, v),
+                                    lambda: attn_kernel(qt, kt, vt, scale=_SCALE))
+    flops = 2 * _HEADS * _SEQ * _SEQ * _DH
+    print(f"timing: XL {t_xl / 1e6:.3f} ms ({flops / t_xl:.1f} GFLOP/s)  "
+          f"SpearVM {t_sp / 1e6:.3f} ms ({flops / t_sp:.1f} GFLOP/s)  "
           f"(XL/SpearVM {t_xl / t_sp:.2f}x)")
 
 
