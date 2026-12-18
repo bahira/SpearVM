@@ -164,7 +164,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 | Certified pruning | [`spur_math/certified.py`](spur_math/certified.py) | BF16 truncation with error bounds, certified argmax |
 | FWHT | [`spur_math/fwht.py`](spur_math/fwht.py) | orthonormal fast Walsh-Hadamard transform |
 | PHOTON | [`spur_math/photon.py`](spur_math/photon.py) | full two-level hierarchy: chunk encoder, converter, local decoder, 3 losses |
-| Examples | [`examples/`](examples/) | training, serving, benches (`bench_kv`, `bench_rope`, `bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`, `bench_photon`, `bench_photon_full`, `bench_activations`, `bench_certified`, `bench_attn`, `bench_tokenizer`, `bench_scale`) |
+| Examples | [`examples/`](examples/) | training, serving, benches (`bench_kv`, `bench_rope`, `bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`, `bench_photon`, `bench_photon_full`, `bench_activations`, `bench_certified`, `bench_attn`, `bench_tokenizer`, `bench_scale`, `bench_xl`) |
 
 ---
 
