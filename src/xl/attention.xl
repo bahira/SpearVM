@@ -1,0 +1,38 @@
+// XL pilot module: the causal attention kernel, copied verbatim from
+// xeno-lang/bench/kernels.xl (MIT License, (c) 2026 Romain Abdel-Aal), with
+// its compile-time constants. Compiled by xeno-lang/xlc.py to attention_xl.c.
+const HEADS: usize = 4
+const HDIM: usize = 64
+const SEQ: usize = 128
+
+@export
+fn attention_f32(O: f32[HEADS][SEQ][HDIM], Q: f32[HEADS][SEQ][HDIM], K: f32[HEADS][SEQ][HDIM], V: f32[HEADS][SEQ][HDIM]) -> void {
+  let s: f32[SEQ]
+  let o: f32[HDIM]
+  for h in 0..HEADS {
+    for i in 0..SEQ {
+      for j in 0..SEQ {
+        if j <= i {
+          let acc: f32 = 0.0
+          for d in 0..HDIM { acc += Q[h, i, d] * K[h, j, d] }
+          s[j] = acc * 0.125
+        } else {
+          s[j] = -1e30
+        }
+      }
+      let mx: f32 = s[0]
+      for j in 1..SEQ { if s[j] > mx { mx = s[j] } }
+      let sum: f32 = 0.0
+      for j in 0..SEQ {
+        s[j] = exp_fast(s[j] - mx)
+        sum += s[j]
+      }
+      for d in 0..HDIM { o[d] = 0.0 }
+      for j in 0..SEQ {
+        let pj: f32 = s[j]
+        for d in 0..HDIM { o[d] += pj * V[h, j, d] }
+      }
+      for d in 0..HDIM { O[h, i, d] = o[d] / sum }
+    }
+  }
+}
