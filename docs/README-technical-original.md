@@ -33,7 +33,7 @@ pip install spur-math
 ## Cas d'usage concrets
 
 Quatre cas sur des données réelles embarquées dans scikit-learn (aucun téléchargement), modèles entraînés
-depuis zéro avec `spur_math.nn`. Détails, tableaux complets et limites : [`docs/USECASES.md`](docs/USECASES.md).
+depuis zéro avec `spur_math.nn`. Détails, tableaux complets et limites : [`docs/USECASES.md`](USECASES.md).
 
 ```bash
 cd examples/usecases && PYTHONPATH=../.. python digits_mlp_train.py
@@ -116,7 +116,7 @@ Chaque noyau documente son erreur contre la loi exacte.
 
 Le FFN fusionné et sa dérivée utilisent la GELU exacte (écart 2,2e-5 contre la loi exacte, dérivée
 vérifiée à 1,4e-9 en f64). Les anciens chiffres « err max 0,0797 » datent de la GELU v1 et ne s'appliquent plus.
-Comparatif des formes championnes : [`CHAMPIONS.md`](CHAMPIONS.md) et [`docs/CHAMPIONS_SUPERSPEAR.md`](docs/CHAMPIONS_SUPERSPEAR.md).
+Comparatif des formes championnes : [`CHAMPIONS.md`](../CHAMPIONS.md) et [`docs/CHAMPIONS_SUPERSPEAR.md`](CHAMPIONS_SUPERSPEAR.md).
 
 ## Benchmarks
 
@@ -135,7 +135,7 @@ pipeline fusionné (GELU appliquée à l'écriture, sans buffer intermédiaire) 
 
 ### Encodeur Transformer end-to-end
 
-[`docs/BENCH_ENCODER_E2E.md`](docs/BENCH_ENCODER_E2E.md) : encodeur 12 couches, d=384, FFN 1536, séquence 128,
+[`docs/BENCH_ENCODER_E2E.md`](BENCH_ENCODER_E2E.md) : encodeur 12 couches, d=384, FFN 1536, séquence 128,
 contre PyTorch CPU et ONNX Runtime (attention, LayerNorm et softmax restent sur PyTorch).
 Avec la GELU exacte, batch 1 : PyTorch 36,4 ms, ONNX Runtime 31,5 ms, SpearVM 45,9 ms (≈0,8× PyTorch).
 **SpearVM est plus lent sur ce modèle**, et l'écart de sortie est de 1e-5 (cosinus 1,000000).

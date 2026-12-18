@@ -196,3 +196,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 ## License
 
 MIT. Support development on [Ko-fi](https://ko-fi.com/bahira).
+
+## Ecosystem
+
+Part of a four-repo pipeline (superspear -> SpearVM -> brainlab -> experiments). See [SYNERGIES.md](SYNERGIES.md); siblings: [SpearVM](https://github.com/bahira/SpearVM), [brainlab](https://github.com/bahira/brainlab), [experiments](https://github.com/bahira/experiments), [superspear](https://github.com/bahira/superspear).
