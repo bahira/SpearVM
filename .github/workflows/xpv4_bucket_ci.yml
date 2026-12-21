@@ -4,20 +4,61 @@ on:
   push:
     paths:
       - 'include/xl_v04_bucket_xpv4.h'
+      - 'include/xl_xpv4_spear_attn.h'
       - 'tests/test_xpv4_bucket_freivalds.c'
+      - 'tests/test_xpv4_d4080_bound.c'
+      - 'tests/test_xpv4_spear_attn.c'
       - '.github/workflows/xpv4_bucket_ci.yml'
   workflow_dispatch:
 
 jobs:
-  test:
+  linux-x64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: GCC ASan/UBSan (D=64 scalar)
-        run: gcc -std=c99 -O1 -g -Wall -Wextra -fsanitize=address,undefined tests/test_xpv4_bucket_freivalds.c -lm -o test_gcc_san && ./test_gcc_san
-      - name: GCC O3 AVX2 (D=64)
-        run: gcc -std=c99 -O3 -mavx2 -Wall -Wextra tests/test_xpv4_bucket_freivalds.c -lm -o test_gcc_avx2 && ./test_gcc_avx2
-      - name: GCC O3 AVX2 (D=128)
-        run: gcc -std=c99 -O3 -mavx2 -DXL_XPV4_D=128 -Wall -Wextra tests/test_xpv4_bucket_freivalds.c -lm -o test_gcc_d128 && ./test_gcc_d128
-      - name: Clang O3 AVX2 (D=64)
-        run: clang -std=c99 -O3 -mavx2 -Wall -Wextra tests/test_xpv4_bucket_freivalds.c -lm -o test_clang_avx2 && ./test_clang_avx2
+      - name: SHA-256 canonical fingerprint
+        run: |
+          echo "### XPv4 Bucket-Factored v0.4.1.1 (linux-x64)" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum include/xl_v04_bucket_xpv4.h | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: GCC ASan/UBSan (D=64 scalar, -Werror)
+        run: gcc -std=c99 -O1 -g -Wall -Wextra -Werror -Wstrict-aliasing=2 -fsanitize=address,undefined tests/test_xpv4_bucket_freivalds.c -lm -o test_gcc_san && ./test_gcc_san
+      - name: GCC Portable ISO C99 mod61 (D=64, -Werror)
+        run: gcc -std=c99 -O3 -DXL_FORCE_PORTABLE_MOD61 -Wall -Wextra -Werror tests/test_xpv4_bucket_freivalds.c -lm -o test_gcc_p61 && ./test_gcc_p61
+      - name: GCC O3 AVX2 (D=64, -Werror)
+        run: gcc -std=c99 -O3 -mavx2 -Wall -Wextra -Werror -Wstrict-aliasing=2 tests/test_xpv4_bucket_freivalds.c -lm -o test_gcc_avx2 && ./test_gcc_avx2 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: GCC O3 AVX2 (D=128, -Werror)
+        run: gcc -std=c99 -O3 -mavx2 -DXL_XPV4_D=128 -Wall -Wextra -Werror -Wstrict-aliasing=2 tests/test_xpv4_bucket_freivalds.c -lm -o test_gcc_d128 && ./test_gcc_d128 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: GCC O3 AVX2 D=4080/4096 overflow gate
+        run: |
+          gcc -std=c99 -O3 -mavx2 -DXL_XPV4_D=4080 -Wall -Wextra -Werror tests/test_xpv4_d4080_bound.c -lm -o test_bound4080 && ./test_bound4080
+          gcc -std=c99 -O3 -mavx2 -DXL_XPV4_D=4096 -Wall -Wextra -Werror tests/test_xpv4_d4080_bound.c -lm -o test_bound4096 && ./test_bound4096
+      - name: SpearVM XPv4 Top-K + LSE2 bridge parity (D=64 & D=128)
+        run: |
+          gcc -std=c99 -O3 -mavx2 -Wall -Wextra -Werror -Wstrict-aliasing=2 tests/test_xpv4_spear_attn.c -lm -o test_spattn64 && ./test_spattn64 | tee -a "$GITHUB_STEP_SUMMARY"
+          gcc -std=c99 -O3 -mavx2 -DXL_XPV4_D=128 -Wall -Wextra -Werror -Wstrict-aliasing=2 tests/test_xpv4_spear_attn.c -lm -o test_spattn128 && ./test_spattn128 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Clang O3 AVX2 (D=64, -Werror)
+        run: clang -std=c99 -O3 -mavx2 -Wall -Wextra -Werror tests/test_xpv4_bucket_freivalds.c -lm -o test_clang_avx2 && ./test_clang_avx2 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  linux-arm64-neon:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: GCC O3 NEON (D=64, -Werror)
+        run: gcc -std=c99 -O3 -Wall -Wextra -Werror -Wstrict-aliasing=2 tests/test_xpv4_bucket_freivalds.c -lm -o test_neon64 && ./test_neon64 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: GCC O3 NEON (D=128, -Werror)
+        run: gcc -std=c99 -O3 -DXL_XPV4_D=128 -Wall -Wextra -Werror -Wstrict-aliasing=2 tests/test_xpv4_bucket_freivalds.c -lm -o test_neon128 && ./test_neon128 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: GCC O3 NEON D=4080 overflow gate
+        run: gcc -std=c99 -O3 -DXL_XPV4_D=4080 -Wall -Wextra -Werror tests/test_xpv4_d4080_bound.c -lm -o test_bound_arm && ./test_bound_arm | tee -a "$GITHUB_STEP_SUMMARY"
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: MSVC C11 O2 AVX2 (_umul128 path)
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /O2 /W3 /WX /arch:AVX2 tests\test_xpv4_bucket_freivalds.c /Fe:test_msvc64.exe && test_msvc64.exe
+          cl /nologo /std:c11 /O2 /W3 /WX /arch:AVX2 /DXL_XPV4_D=128 tests\test_xpv4_bucket_freivalds.c /Fe:test_msvc128.exe && test_msvc128.exe
+          cl /nologo /std:c11 /O2 /W3 /WX /arch:AVX2 /DXL_XPV4_D=4080 tests\test_xpv4_d4080_bound.c /Fe:test_bound_win.exe && test_bound_win.exe
+          cl /nologo /std:c11 /O2 /W3 /WX /arch:AVX2 tests\test_xpv4_spear_attn.c /Fe:test_spattn_win.exe && test_spattn_win.exe
