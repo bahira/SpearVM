@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="SpearVM W^X JIT runtime, SPUR-TERNLOG vpternlogd explorer, SPUR-KAN, and XPv4-ADAPTIVE.">
+  <title>SpearVM — CPU SIMD Math, W^X JIT &amp; SPUR-TERNLOG</title>
+  
+  <style>
+:root {
+  color-scheme: dark;
+  --bg: #060913;
+  --bg-2: #0a1020;
+  --surface: rgba(14, 21, 38, 0.82);
+  --surface-solid: #0e1526;
+  --surface-hover: #141e36;
+  --border: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(56, 189, 248, 0.42);
+  --text: #e6edf7;
+  --text-muted: #93a4bd;
+  --text-dim: #64748b;
+  --accent: #22d3ee;
+  --accent-2: #34d399;
+  --accent-3: #a78bfa;
+  --accent-warn: #fbbf24;
+  --accent-danger: #fb7185;
+  --glow-a: rgba(34, 211, 238, 0.14);
+  --glow-b: rgba(52, 211, 153, 0.11);
+  --glow-c: rgba(167, 139, 250, 0.11);
+  --shadow: 0 20px 60px rgba(2, 6, 23, 0.55);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f7fb;
+  --bg-2: #e9eff7;
+  --surface: rgba(255, 255, 255, 0.88);
+  --surface-solid: #ffffff;
+  --surface-hover: #f0f5fc;
+  --border: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(2, 132, 199, 0.42);
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+  --accent: #0284c7;
+  --accent-2: #059669;
+  --accent-3: #7c3aed;
+  --accent-warn: #d97706;
+  --accent-danger: #e11d48;
+  --glow-a: rgba(2, 132, 199, 0.10);
+  --glow-b: rgba(5, 150, 105, 0.08);
+  --glow-c: rgba(124, 58, 237, 0.08);
+  --shadow: 0 14px 36px rgba(15, 23, 42, 0.08);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  color: var(--text);
+  background:
+    radial-gradient(900px 460px at 8% -4%, var(--glow-a), transparent 60%),
+    radial-gradient(760px 440px at 94% 6%, var(--glow-c), transparent 60%),
+    radial-gradient(840px 520px at 52% 96%, var(--glow-b), transparent 62%),
+    var(--bg);
+  background-attachment: fixed;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+code {
+  background: rgba(148, 163, 184, 0.14);
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+  font-size: 0.88em;
+}
+pre {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1rem 1.15rem;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  margin: 0.75rem 0 0;
+}
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0.62rem 1.1rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 1rem;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-size: 0.96rem;
+  white-space: nowrap;
+}
+.brand:hover { text-decoration: none; }
+.brand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 0 12px var(--accent);
+}
+.eco-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.28rem;
+  margin-left: auto;
+}
+.eco-link {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.28rem 0.56rem;
+  border-radius: 999px;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  transition: all 0.16s ease;
+  white-space: nowrap;
+}
+.eco-link:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border);
+  text-decoration: none;
+}
+.eco-link.active {
+  color: #060913;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  border-color: transparent;
+}
+[data-theme="light"] .eco-link.active { color: #ffffff; }
+.theme-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 0.3rem 0.62rem;
+  font-size: 0.78rem;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  transition: border-color 0.16s ease;
+}
+.theme-btn:hover { border-color: var(--border-strong); }
+.wrap {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 2.4rem 1.15rem 4rem;
+}
+.hero {
+  padding: 1.8rem 0 2rem;
+  border-bottom: 1px solid var(--border);
+}
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.74rem;
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--accent);
+  border: 1px solid var(--border-strong);
+  background: rgba(34, 211, 238, 0.08);
+  padding: 0.28rem 0.7rem;
+  border-radius: 999px;
+  margin-bottom: 1rem;
+}
+h1 {
+  margin: 0;
+  font-size: clamp(2rem, 4.4vw, 3.3rem);
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  font-weight: 850;
+}
+.grad {
+  background: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 48%, var(--accent-3) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.hero-sub {
+  margin: 0.95rem 0 1.4rem;
+  max-width: 68ch;
+  color: var(--text-muted);
+  font-size: 1.04rem;
+}
+.cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  align-items: center;
+  margin-bottom: 1.15rem;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.56rem 1.02rem;
+  border-radius: 10px;
+  font-size: 0.86rem;
+  font-weight: 650;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.btn:hover { transform: translateY(-1px); border-color: var(--border-strong); text-decoration: none; }
+.btn-primary {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #041016;
+  border-color: transparent;
+}
+[data-theme="light"] .btn-primary { color: #ffffff; }
+.cmd-bar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.5rem 0.55rem 0.5rem 0.85rem;
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: 0.83rem;
+}
+.cmd-bar span { overflow-x: auto; white-space: nowrap; color: var(--accent-2); }
+.copy-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 0.28rem 0.6rem;
+  font-size: 0.74rem;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+.copy-btn:hover { border-color: var(--border-strong); }
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.9rem;
+  margin-top: 1.5rem;
+}
+.kpi {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 1.05rem 1.15rem;
+  box-shadow: var(--shadow);
+}
+.kpi-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+}
+.kpi-val {
+  margin-top: 0.3rem;
+  font-size: 1.55rem;
+  font-weight: 800;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.kpi-val.c1 { color: var(--accent); }
+.kpi-val.c2 { color: var(--accent-2); }
+.kpi-val.c3 { color: var(--accent-3); }
+.kpi-val.cw { color: var(--accent-warn); }
+.kpi-note { font-size: 0.8rem; color: var(--text-muted); margin-top: 0.25rem; }
+section { margin-top: 2.7rem; }
+h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.48rem;
+  letter-spacing: -0.02em;
+}
+.sec-lead { margin: 0 0 1.2rem; color: var(--text-muted); font-size: 0.95rem; max-width: 72ch; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 1rem; }
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 1.2rem 1.25rem;
+  box-shadow: var(--shadow);
+}
+.card h3 { margin: 0 0 0.45rem; font-size: 1.03rem; }
+.card p { margin: 0 0 0.65rem; color: var(--text-muted); font-size: 0.91rem; }
+.pill-row { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.6rem 0; }
+.pill {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  background: rgba(148, 163, 184, 0.08);
+}
+.pill.ok { color: var(--accent-2); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.09); }
+.pill.info { color: var(--accent); border-color: rgba(34, 211, 238, 0.4); background: rgba(34, 211, 238, 0.09); }
+.pill.purp { color: var(--accent-3); border-color: rgba(167, 139, 250, 0.4); background: rgba(167, 139, 250, 0.09); }
+.pill.warn { color: var(--accent-warn); border-color: rgba(251, 191, 36, 0.42); background: rgba(251, 191, 36, 0.09); }
+.pill.bad { color: var(--accent-danger); border-color: rgba(251, 113, 133, 0.42); background: rgba(251, 113, 133, 0.09); }
+.tab-row { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 1rem; }
+.tab {
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-muted);
+  border-radius: 9px;
+  padding: 0.42rem 0.8rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.tab:hover { color: var(--text); border-color: var(--border-strong); }
+.tab.active {
+  background: rgba(34, 211, 238, 0.16);
+  color: var(--accent);
+  border-color: var(--border-strong);
+}
+.bar-list { display: flex; flex-direction: column; gap: 0.65rem; }
+.bar-row { display: grid; grid-template-columns: minmax(140px, 210px) 1fr auto; gap: 0.7rem; align-items: center; }
+.bar-name { font-family: var(--font-mono); font-size: 0.8rem; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-track { height: 12px; background: rgba(148, 163, 184, 0.14); border-radius: 999px; overflow: hidden; }
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.bar-fill.purp { background: linear-gradient(90deg, var(--accent-3), var(--accent)); }
+.bar-fill.warn { background: linear-gradient(90deg, var(--accent-warn), #fb923c); }
+.bar-fill.bad { background: linear-gradient(90deg, var(--accent-danger), #f43f5e); }
+.bar-val { font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-muted); white-space: nowrap; min-width: 90px; text-align: right; }
+.tbl-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+th, td { text-align: left; padding: 0.62rem 0.72rem; border-bottom: 1px solid var(--border); }
+th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); font-family: var(--font-mono); }
+td.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; text-align: right; }
+.limits {
+  background: rgba(251, 191, 36, 0.06);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  border-radius: 14px;
+  padding: 1.25rem 1.35rem;
+}
+.limits h3 { margin: 0 0 0.55rem; color: var(--accent-warn); font-size: 1rem; }
+.limits ul { margin: 0; padding-left: 1.2rem; color: var(--text-muted); font-size: 0.9rem; }
+.limits li { margin: 0.32rem 0; }
+.asset-img { width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--border); display: block; background: var(--bg-2); }
+.sec-nav { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 0.5rem; font-size: 0.8rem; color: var(--text-muted); }
+.sec-nav a { color: var(--text-muted); }
+.sec-nav a:hover { color: var(--accent); }
+footer {
+  margin-top: 3.5rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 0.82rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8rem 1.6rem;
+  justify-content: space-between;
+}
+footer a { color: var(--text-muted); }
+@media (max-width: 680px) {
+  .bar-row { grid-template-columns: 1fr auto; }
+  .bar-track { grid-column: 1 / -1; order: 3; }
+  .eco-switcher { margin-left: 0; }
+}
+
+.tt-grid { display: grid; grid-template-columns: repeat(4, minmax(60px, 1fr)); gap: 0.45rem; margin-top: 0.85rem; }
+.tt-cell {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.55rem;
+  text-align: center;
+  background: var(--bg-2);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  transition: all 0.14s ease;
+}
+.tt-cell.on { border-color: var(--accent-2); background: rgba(52, 211, 153, 0.16); color: var(--accent-2); }
+.tt-cell .bits { font-size: 0.7rem; color: var(--text-dim); display: block; }
+.tt-cell .out { font-size: 1.05rem; font-weight: 800; }
+@media (max-width: 520px) { .tt-grid { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top"><span class="brand-dot"></span><span>SpearVM</span></a>
+      <nav class="eco-switcher" aria-label="XENO Ecosystem">
+        <a class="eco-link" href="https://bahira.github.io/">Hub</a><a class="eco-link" href="https://bahira.github.io/xeno/">XENO</a><a class="eco-link" href="https://bahira.github.io/xeno-lang/">XL</a><a class="eco-link" href="https://bahira.github.io/xeno-osfs/">OSFS</a><a class="eco-link active" href="https://bahira.github.io/SpearVM/">SpearVM</a><a class="eco-link" href="https://bahira.github.io/xeno-browser/">Browser</a><a class="eco-link" href="https://bahira.github.io/kernel-forge/">kernel-forge</a><a class="eco-link" href="https://bahira.github.io/xeno-kernel/">xeno-kernel</a>
+      </nav>
+      <button class="theme-btn" id="themeToggle" type="button" aria-label="Toggle color theme">Light</button>
+    </div>
+  </header>
+  <main class="wrap" id="top">
+    
+<section class="hero" style="margin-top:0">
+  <div class="eyebrow">SpearVM &middot; CPU SIMD Math &middot; W^X x64 JIT &middot; AVX2 / AVX-512</div>
+  <h1>W^X JIT Kernels at <span class="grad">299.38 GGates/s</span> on Plain CPU</h1>
+  <p class="hero-sub">
+    Vectorized transcendental math, tiled matmul, MiniGPT with KV cache, <strong>SPUR-64 W^X JIT</strong>,
+    <strong>SPUR-TERNLOG (M4)</strong> EVEX <code>vpternlogd</code> JIT (0 B weights), <strong>SPUR-KAN (M9)</strong>, and <strong>XPv4-ADAPTIVE (M10)</strong>.
+  </p>
+  <div class="cta-row">
+    <a class="btn btn-primary" href="https://github.com/bahira/SpearVM">GitHub Repository</a>
+    <a class="btn" href="https://pypi.org/project/spur-math/">PyPI: spur-math</a>
+  </div>
+  <div class="cmd-bar">
+    <span>python build_package.py --install</span>
+    <button class="copy-btn" type="button" data-copy="python build_package.py --install">Copy</button>
+  </div>
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">SPUR-TERNLOG JIT (M4)</div>
+      <div class="kpi-val c2">299.38 GG/s</div>
+      <div class="kpi-note">10.95 ms (32-gate DAG) &middot; 11.57&times; vs C99 &middot; 0 B weights</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">SPUR-64 W^X JIT</div>
+      <div class="kpi-val c1">309 Mips</div>
+      <div class="kpi-note">103.70 ms &middot; 4.14&times; vs libm (see <code>lse2</code> note)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">SPUR-KAN AVX2 (M9)</div>
+      <div class="kpi-val c3">285.9 Mpts/s</div>
+      <div class="kpi-note">LUT-256: 3.67 ms (59 dB) &middot; Cubic-64: 125.5 Mpts/s (121.3 dB)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">XPv4-ADAPTIVE (M10)</div>
+      <div class="kpi-val cw">20.5&times;&ndash;43.0&times;</div>
+      <div class="kpi-note">Needles (SOA3) &middot; Gaussian/uniform 0.84&times;&ndash;0.96&times;</div>
+    </div>
+  </div>
+</section>
+
+<section id="ternlog-lab">
+  <h2>Interactive <code>imm8</code> Truth-Table Explorer (<code>vpternlogd</code> / <code>lop3.b32</code>)</h2>
+  <p class="sec-lead">
+    Any 3-input Boolean gate is encoded in one single byte (<code>imm8</code> &isin; <code>0..255</code>). Click presets or toggle any row below to inspect its exact hardware immediate — all <strong>256/256</strong> immediates are verified bit-exact across C99, SWAR JIT, and EVEX AVX-512 W^X JIT.
+  </p>
+  <div class="card">
+    <div class="tab-row">
+      <button class="tab active" type="button" data-imm="150">0x96 (XOR3)</button>
+      <button class="tab" type="button" data-imm="232">0xE8 (MAJ3)</button>
+      <button class="tab" type="button" data-imm="202">0xCA (MUX a?b:c)</button>
+      <button class="tab" type="button" data-imm="128">0x80 (AND3)</button>
+      <button class="tab" type="button" data-imm="254">0xFE (OR3)</button>
+    </div>
+    <div class="pill-row">
+      <span class="pill ok mono" id="immHex">imm8 = 0x96 (150)</span>
+      <span class="pill info mono" id="immBin">0b10010110</span>
+      <span class="pill purp mono" id="immExpr">a ^ b ^ c</span>
+    </div>
+    <pre id="immAsm"></pre>
+    <div class="tt-grid" id="ttGrid"></div>
+  </div>
+</section>
+
+<section id="benchmarks">
+  <h2>Verified Runtime Benchmarks</h2>
+  <div class="card">
+    <div class="tab-row">
+      <button class="tab active" type="button" data-sb="ternlog">M4 SPUR-TERNLOG (GG/s &uarr;)</button>
+      <button class="tab" type="button" data-sb="spur64">SPUR-64 VM/JIT (Mips &uarr;)</button>
+      <button class="tab" type="button" data-sb="kan">M9 SPUR-KAN (Mpts/s &uarr;)</button>
+    </div>
+    <div class="bar-list" id="spearBars"></div>
+    <p id="spearNote" style="margin-top:0.85rem;font-size:0.86rem;color:var(--text-muted)"></p>
+  </div>
+</section>
+
+<section id="limits">
+  <div class="limits">
+    <h3>Honest Limits</h3>
+    <ul>
+      <li><strong><code>SPUR-64</code> <code>lse2</code> approximation:</strong> <code>spur_k_lse2</code> computes <code>fmax(a, b)</code> rather than exact <code>logaddexp(a, b)</code> (max error <code>ln 2 &approx; 0.69315</code>), shifting the benchmark checksum by <code>-43%</code> vs native <code>libm</code>.</li>
+      <li><strong>Matmul vs BLAS at scale:</strong> At <code>512&times;512</code> calm, SpearVM hits <code>33.29</code> vs <code>23.24</code> GFLOPS (<code>2.80</code> loaded); at <code>2048&times;2048</code> it trails tuned BLAS (<code>23.98&ndash;28.90</code> vs <code>78.09&ndash;97.54</code> GFLOPS).</li>
+      <li><strong><code>MLP 32&times;32 f32</code> control:</strong> Logic-gate throughput (<code>299.38 GG/s</code>) is NOT equivalent to dense float inference (control MLP runs at <code>132.39 ms / 1.51 MInf/s</code>).</li>
+      <li><strong>PyPI 0.5.3 stale:</strong> Install via <code>python build_package.py --install</code> until a new release publishes the native C sources.</li>
+    </ul>
+  </div>
+</section>
+
+    <footer>
+      <div><strong>SpearVM</strong> &middot; Updated <code>2026-12-21</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
+      <div>
+        <a href="https://github.com/bahira/SpearVM">Source on GitHub</a>
+        &middot; <a href="https://bahira.github.io/">Ecosystem Hub</a>
+        &middot; <a href="https://ko-fi.com/bahira">Ko-fi</a>
+        &middot; Clean-room implementations (zero <code>MITNC-1.0</code> code copied)
+      </div>
+    </footer>
+  </main>
+  <script>
+(function() {
+  const key = 'xeno_dso_theme';
+  const saved = localStorage.getItem(key);
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.setAttribute('data-theme', saved);
+  }
+  const tbtn = document.getElementById('themeToggle');
+  if (tbtn) {
+    const syncLabel = () => {
+      const t = document.documentElement.getAttribute('data-theme') || 'dark';
+      tbtn.textContent = t === 'light' ? 'Dark' : 'Light';
+    };
+    syncLabel();
+    tbtn.addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      const nxt = cur === 'light' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', nxt);
+      localStorage.setItem(key, nxt);
+      syncLabel();
+    });
+  }
+  document.querySelectorAll('[data-copy]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const txt = btn.getAttribute('data-copy');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+      }
+      const old = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = old; }, 1200);
+    });
+  });
+})();
+
+(function() {
+  const PRESETS = {
+    150: 'a ^ b ^ c (3-input parity / XOR3)',
+    232: '(a & b) | (b & c) | (a & c) (majority / MAJ3)',
+    202: '(a & b) | (~a & c) (bitwise mux a ? b : c)',
+    128: 'a & b & c (AND3)',
+    254: 'a | b | c (OR3)',
+  };
+  let curImm = 0x96;
+  const grid = document.getElementById('ttGrid');
+  const hexEl = document.getElementById('immHex');
+  const binEl = document.getElementById('immBin');
+  const exprEl = document.getElementById('immExpr');
+  const asmEl = document.getElementById('immAsm');
+  function drawTT() {
+    const h = '0x' + curImm.toString(16).toUpperCase().padStart(2, '0');
+    hexEl.textContent = `imm8 = ${h} (${curImm})`;
+    binEl.textContent = '0b' + curImm.toString(2).padStart(8, '0');
+    exprEl.textContent = PRESETS[curImm] || 'custom 3-input Boolean LUT';
+    asmEl.textContent = `// AVX-512 EVEX (W^X JIT)
+vpternlogd zmm0, zmm1, zmm2, ${h}
+
+// CUDA PTX (sm_50+)
+lop3.b32   d, a, b, c, ${h};`;
+    let html = '';
+    for (let idx = 7; idx >= 0; idx--) {
+      const a = (idx >> 2) & 1, b = (idx >> 1) & 1, c = idx & 1;
+      const out = (curImm >> idx) & 1;
+      html += `<button type="button" class="tt-cell ${out ? 'on' : ''}" data-bit="${idx}"><span class="bits">a=${a} b=${b} c=${c} (bit ${idx})</span><span class="out">${out}</span></button>`;
+    }
+    grid.innerHTML = html;
+    grid.querySelectorAll('.tt-cell').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const bit = Number(btn.getAttribute('data-bit'));
+        curImm ^= (1 << bit);
+        drawTT();
+      });
+    });
+  }
+  document.querySelectorAll('[data-imm]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-imm]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      curImm = Number(btn.getAttribute('data-imm'));
+      drawTT();
+    });
+  });
+  drawTT();
+
+  const BENCH = {
+    ternlog: {
+      note: '32-gate DAG, 200k iterations, 0 B weights, SysV + Win64 ABI-safe W^X JIT (PR #11 4fd6ec3). Phase 3 re-run: 13.21 ms / 248.10 GG/s.',
+      max: 299.38,
+      rows: [
+        ['AVX-512 W^X JIT', 299.38, '299.38 GG/s (11.57×)', ''],
+        ['SWAR 64-bit JIT', 38.46, '38.46 GG/s (1.49×)', 'info'],
+        ['C99 scalar ref', 25.87, '25.87 GG/s (1.00×)', 'warn'],
+      ]
+    },
+    spur64: {
+      note: 'N=2M, best of 5. Caveat: lse2 is implemented as fmax(a,b) in VM turbo/JIT (-43% checksum delta vs libm).',
+      max: 309,
+      rows: [
+        ['VM JIT x64 W^X', 309, '309 Mips (103.70 ms, 4.14×)', ''],
+        ['VM turbo', 192, '192 Mips (166.47 ms, 2.58×)', 'info'],
+        ['Native libm ref', 74.6, '428.96 ms (1.00×)', 'purp'],
+        ['VM exact', 67, '67 Mips (479.16 ms)', 'warn'],
+      ]
+    },
+    kan: {
+      note: 'N=1 048 576 f32 evaluations. LUT-256 trades accuracy (59.0 dB) for speed; Cubic-64 Horner reaches 121.3 dB.',
+      max: 285.9,
+      rows: [
+        ['LUT-KAN 256 AVX2', 285.9, '285.9 Mpts/s (3.67 ms, 59.0 dB)', ''],
+        ['Cubic-KAN 64 AVX2', 125.5, '125.5 Mpts/s (8.36 ms, 121.3 dB)', 'info'],
+        ['TEX-KAN 8×8×8 CPU', 103.1, '103.1 Mpts/s (10.17 ms)', 'warn'],
+      ]
+    }
+  };
+  const bEl = document.getElementById('spearBars');
+  const nEl = document.getElementById('spearNote');
+  function drawBench(k) {
+    const d = BENCH[k];
+    bEl.innerHTML = d.rows.map(([nm, v, lbl, cls]) => {
+      const pct = Math.max(3, Math.min(100, (v / d.max) * 100)).toFixed(1);
+      return `<div class="bar-row"><div class="bar-name">${nm}</div><div class="bar-track"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div><div class="bar-val">${lbl}</div></div>`;
+    }).join('');
+    nEl.textContent = d.note;
+  }
+  document.querySelectorAll('[data-sb]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-sb]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      drawBench(btn.getAttribute('data-sb'));
+    });
+  });
+  drawBench('ternlog');
+})();
+</script>
+</body>
+</html>
