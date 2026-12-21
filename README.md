@@ -179,6 +179,7 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 - The int8 KV cache (`kv8`) is a numpy reference with a proved score bound (75% certified argmax on random Gaussian data at dh=32, zero disagreements); it is not wired into MiniGPT inference and is not faster than fp32 - it is the memory path with an exactness certificate, the remaining rows must fall back to fp32.
 - The BPE tokenizer is pure Python: encode is a lazy heap over adjacent pairs (O(n log n), exact same output as the naive scan, tested), 1486 kB/s at 512 merges on CI.
 - bf16/fp16 is still not a full dtype path: there is one bf16 kernel (activations in the AVX2 GEMV, exact widening), verified against a scalar oracle - no bf16 storage, GEMM or backward pass, because there is no `avx512_bf16` hardware here to verify them against, and every number in this repo is measured.
+- In the `SPUR-64` register VM/JIT (`src/spur_posix.c`, `examples/bench_native_vs_jit_posix.c`), `lse2` (`spur_k_lse2`) is implemented as `fmax(a, b)` rather than exact `logaddexp(a, b)` (max error `ln 2 ≈ 0.69315`). In the VM turbo benchmark, this shifts the cumulative checksum by roughly `-43%` compared with native `libm` (`+2.06M` vs `+3.63M`), so turbo speedups are NOT drop-in IEEE-equivalent to `logaddexp`.
 
 ---
 

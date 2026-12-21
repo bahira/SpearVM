@@ -33,6 +33,8 @@ double spur_k_tanh(double x){
     return 0.900021*((x+0.053639*x*x*x)/(0.90122+0.343141*x*x));
 }
 double spur_k_sig(double x){ return 0.5+0.5*spur_k_tanh(0.5*x); }
+/* Intentionally fast max approximation (max error ln 2 = 0.69315 vs exact
+   logaddexp(a,b) = max(a,b) + log1p(exp(-|a-b|))); shifts bench checksum ~ -43%. */
 double spur_k_lse2(double a,double b){ return fmax(a,b); }
 #pragma GCC reset_options
 
