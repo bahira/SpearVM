@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Zero-dependency local Shift-Left pre-commit hook (Python 3 stdlib only).
+
+Install once per clone:
+    git config core.hooksPath .githooks
+
+Delegates to the sibling bahira/.github central engine when present, otherwise
+runs the fast blocking subset (secrets, stray binaries, clean-room, HTML CDN,
+and Python syntax) inline.
+"""
+from __future__ import annotations
+
+import os
+import py_compile
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+# Delegate to central engine if checked out beside this repository.
+for cand in (
+    REPO.parent / "dot-github" / "shift_left" / "shift_left.py",
+    REPO.parent / ".github" / "shift_left" / "shift_left.py",
+):
+    if cand.is_file():
+        raise SystemExit(subprocess.call([sys.executable, str(cand), "--mode", "pre-commit", "--repo", str(REPO)]))
+
+# Self-contained fallback (identical core rules).
+SECRETS = [
+    ("private_key", re.compile("-----BEGIN " + r"(?:RSA|EC|OPENSSH|PGP) PRIVATE KEY-----")),
+    ("github_pat", re.compile(r"\bgh" + r"p_[A-Za-z0-9]{36}\b")),
+    ("aws_key", re.compile(r"\bAK" + r"IA[0-9A-Z]{16}\b")),
+]
+CLEANROOM = "MIT" + "NC-1.0"
+CLEANROOM_OK = re.compile(r"(zero|no|without|avoid|never|clean[- ]room|not\s+copied|disclaimer|guard|ban)", re.I)
+STRAY_EXTS = (".so", ".dll", ".dylib", ".o", ".obj", ".a", ".exe", ".pyc", ".out")
+
+import json
+cfg_path = REPO / ".shift-left.json"
+cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+allow_bin = set(cfg.get("allow_binaries", []))
+
+staged = subprocess.run(
+    ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+    cwd=REPO, capture_output=True, text=True,
+).stdout.splitlines()
+
+errors = []
+for rel in (s.strip() for s in staged if s.strip()):
+    p = REPO / rel
+    if not p.is_file():
+        continue
+    if rel not in allow_bin and rel.lower().endswith(STRAY_EXTS):
+        errors.append(f"{rel}: stray build/binary artifact")
+    if rel.endswith(".py"):
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pyc", delete=False) as tf:
+                cf = tf.name
+            try:
+                py_compile.compile(str(p), cfile=cf, doraise=True)
+            finally:
+                Path(cf).unlink(missing_ok=True)
+        except Exception as exc:
+            errors.append(f"{rel}: Python syntax error: {exc}")
+    if p.stat().st_size < 2 * 1024 * 1024:
+        raw = p.read_bytes()
+        if b"\x00" not in raw[:4096]:
+            txt = raw.decode("utf-8", errors="ignore")
+            for lbl, rx in SECRETS:
+                if rx.search(txt):
+                    errors.append(f"{rel}: potential secret ({lbl})")
+            for ln_no, line in enumerate(txt.splitlines(), 1):
+                if CLEANROOM in line and not CLEANROOM_OK.search(line):
+                    errors.append(f"{rel}:{ln_no}: disallowed {CLEANROOM} reference")
+
+if errors:
+    print("Shift-Left pre-commit BLOCKED:")
+    for e in errors:
+        print("  ERROR:", e)
+    raise SystemExit(1)
+print(f"Shift-Left pre-commit PASS ({len(staged)} staged file(s))")

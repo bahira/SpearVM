@@ -1,0 +1,13 @@
+name: Shift-Left Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shift-left:
+    uses: bahira/.github/.github/workflows/shift-left.yml@main
