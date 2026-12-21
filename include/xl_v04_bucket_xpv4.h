@@ -112,7 +112,7 @@ typedef struct {
 typedef struct {
     const xl_xpv4_meta_t *sp_meta;     /* Tier 1: ceil(num_chunks / XL_XPV4_SP_CHUNKS) super-pages */
     const xl_xpv4_meta_t *chunk_meta;  /* Tier 2: num_chunks contiguous chunk metadata */
-    const int8_t         *k_payload;   /* Tier 3: num_chunks * XL_XPV4_CHUNK_SZ * XL_XPV4_D bytes */
+    const int8_t         *k_payload;   /* Tier 3: num_chunks * XL_XPV4_CHUNK_SZ * XL_XPV4_D bytes (full/padded chunks) */
     size_t                num_chunks;
     size_t                num_sp;
 } xl_xpv4_soa_index_t;
@@ -242,8 +242,8 @@ static inline float xl_xpv4_dual_ub_meta_prep(
 #endif
     const float factor_box  = (qp->q_scale * m->scale)    * qp->inv_sqrt_d;
     const float factor_ball = (qp->q_scale * m->mu_scale) * qp->inv_sqrt_d;
-    const float slack_box   = (127.0f * qp->q_l1_err * m->scale) * qp->inv_sqrt_d;
-    const float slack_ball  = (127.0f * qp->q_l1_err * m->mu_scale + qp->q_l2_norm * m->radius) * qp->inv_sqrt_d;
+    const float slack_box   = (128.0f * qp->q_l1_err * m->scale) * qp->inv_sqrt_d;
+    const float slack_ball  = (128.0f * qp->q_l1_err * m->mu_scale + qp->q_l2_norm * m->radius) * qp->inv_sqrt_d;
     const float ub_box      = (float)box_acc  * factor_box  + slack_box;
     const float ub_ball     = (float)ball_acc * factor_ball + slack_ball;
     const float ub          = (ub_box < ub_ball) ? ub_box : ub_ball;
@@ -336,34 +336,38 @@ static inline xl_xpv4_bucket_result_t xl_xpv4_bucket_argmax(
 ) {
     xl_xpv4_bucket_result_t res;
     res.best_acc = INT64_MIN;
-    res.best_score = -1.0e30f;
+    res.best_score = -INFINITY;
     res.best_idx = 0;
     res.sp_opened = 0;
     res.chunks_opened = 0;
     res.freivalds_ok = (num_chunks == 0) ? 1 : 0;
     if (num_chunks == 0) return res;
+    if (!chunks || !q_i16) return res;
 
     xl_xpv4_query_prep_t qp;
     xl_xpv4_prep_query(&qp, q_i16, q_scale, q_l1_err, q_l2_norm);
+    int has_best = 0;
 
     for (size_t c_idx = 0; c_idx < num_chunks; ++c_idx) {
         const xl_xpv4_chunk_t *c = &chunks[c_idx];
         xl_xpv4_meta_t cm;
         memcpy(&cm, c, sizeof(cm));
         float ub = xl_xpv4_dual_ub_meta_prep(&cm, &qp);
-        if (ub < res.best_score) continue;
+        if (has_best && ub < res.best_score) continue;
         res.chunks_opened++;
         const float factor = (qp.q_scale * c->scale) * qp.inv_sqrt_d;
         for (int t = 0; t < XL_XPV4_CHUNK_SZ; ++t) {
             int64_t acc = xl_bucket_dot_i8_i16_exact(c->k_i8[t], qp.q_i16);
             float score = (float)acc * factor;
-            if (score > res.best_score) {
+            if (!has_best || score > res.best_score) {
+                has_best = 1;
                 res.best_score = score;
                 res.best_acc   = acc;
                 res.best_idx   = c_idx * XL_XPV4_CHUNK_SZ + (size_t)t;
             }
         }
     }
+    if (!has_best) return res;
     size_t bc = res.best_idx / XL_XPV4_CHUNK_SZ;
     size_t bt = res.best_idx % XL_XPV4_CHUNK_SZ;
     res.freivalds_ok = xl_freivalds_verify_dot(chunks[bc].k_i8[bt], qp.q_i16, res.best_acc);
@@ -401,45 +405,55 @@ static inline xl_xpv4_bucket_result_t xl_xpv4_soa_argmax(
 ) {
     xl_xpv4_bucket_result_t res;
     res.best_acc = INT64_MIN;
-    res.best_score = -1.0e30f;
+    res.best_score = -INFINITY;
     res.best_idx = 0;
     res.sp_opened = 0;
     res.chunks_opened = 0;
-    res.freivalds_ok = (idx->num_chunks == 0) ? 1 : 0;
-    if (idx->num_chunks == 0) return res;
+    res.freivalds_ok = 0;
+    if (!idx || !qp) return res;
+    if (idx->num_chunks == 0) {
+        res.freivalds_ok = 1;
+        return res;
+    }
+    if (!idx->sp_meta || !idx->chunk_meta || !idx->k_payload) return res;
+    const size_t expected_sp = (idx->num_chunks + (size_t)XL_XPV4_SP_CHUNKS - 1u) / (size_t)XL_XPV4_SP_CHUNKS;
+    if (idx->num_sp < expected_sp) return res;
+    const size_t num_sp = expected_sp;
 
     xl_xpv4_sp_cand_t sp_cands[XL_XPV4_MAX_BF_SP];
-    int use_bf = (idx->num_sp <= XL_XPV4_MAX_BF_SP);
+    int use_bf = (num_sp <= XL_XPV4_MAX_BF_SP);
     if (use_bf) {
-        for (size_t sp = 0; sp < idx->num_sp; ++sp) {
+        for (size_t sp = 0; sp < num_sp; ++sp) {
             sp_cands[sp].ub = xl_xpv4_dual_ub_meta_prep(&idx->sp_meta[sp], qp);
             sp_cands[sp].sp = sp;
         }
-        xl_xpv4_sort_sp_desc(sp_cands, idx->num_sp);
+        xl_xpv4_sort_sp_desc(sp_cands, num_sp);
     }
 
-    for (size_t ord = 0; ord < idx->num_sp; ++ord) {
+    int has_best = 0;
+    for (size_t ord = 0; ord < num_sp; ++ord) {
         size_t sp;
         float sp_ub;
         if (use_bf) {
             sp = sp_cands[ord].sp;
             sp_ub = sp_cands[ord].ub;
-            if (sp_ub < res.best_score) break; /* Sorted descending: all remaining SPs are provably pruned */
+            if (has_best && sp_ub < res.best_score) break; /* Sorted descending: all remaining SPs are provably pruned */
         } else {
             sp = ord;
             sp_ub = xl_xpv4_dual_ub_meta_prep(&idx->sp_meta[sp], qp);
-            if (sp_ub < res.best_score) continue;
+            if (has_best && sp_ub < res.best_score) continue;
         }
         res.sp_opened++;
 
         size_t c_start = sp * (size_t)XL_XPV4_SP_CHUNKS;
+        if (c_start >= idx->num_chunks) continue;
         size_t c_end   = c_start + (size_t)XL_XPV4_SP_CHUNKS;
         if (c_end > idx->num_chunks) c_end = idx->num_chunks;
 
         for (size_t c_idx = c_start; c_idx < c_end; ++c_idx) {
             const xl_xpv4_meta_t *cm = &idx->chunk_meta[c_idx];
             float c_ub = xl_xpv4_dual_ub_meta_prep(cm, qp);
-            if (c_ub < res.best_score) continue;
+            if (has_best && c_ub < res.best_score) continue;
             res.chunks_opened++;
 
             const float factor = (qp->q_scale * cm->scale) * qp->inv_sqrt_d;
@@ -448,7 +462,8 @@ static inline xl_xpv4_bucket_result_t xl_xpv4_soa_argmax(
                 const int8_t *kt = base + (size_t)t * (size_t)XL_XPV4_D;
                 int64_t acc = xl_bucket_dot_i8_i16_exact(kt, qp->q_i16);
                 float score = (float)acc * factor;
-                if (score > res.best_score) {
+                if (!has_best || score > res.best_score) {
+                    has_best = 1;
                     res.best_score = score;
                     res.best_acc   = acc;
                     res.best_idx   = c_idx * (size_t)XL_XPV4_CHUNK_SZ + (size_t)t;
@@ -456,6 +471,7 @@ static inline xl_xpv4_bucket_result_t xl_xpv4_soa_argmax(
             }
         }
     }
+    if (!has_best) return res;
     const int8_t *win_k = idx->k_payload + res.best_idx * (size_t)XL_XPV4_D;
     res.freivalds_ok = xl_freivalds_verify_dot(win_k, qp->q_i16, res.best_acc);
     return res;
@@ -486,22 +502,31 @@ static inline xl_xpv4_topk_stats_t xl_xpv4_soa_topk(
     st.sp_opened = 0;
     st.chunks_opened = 0;
     st.count = 0;
+    st.freivalds_ok = 0;
+    if (!idx || !qp) return st;
+    if (idx->num_chunks == 0 || K == 0) {
+        st.freivalds_ok = 1;
+        return st;
+    }
+    if (!out_topk || !idx->sp_meta || !idx->chunk_meta || !idx->k_payload) return st;
+    const size_t expected_sp = (idx->num_chunks + (size_t)XL_XPV4_SP_CHUNKS - 1u) / (size_t)XL_XPV4_SP_CHUNKS;
+    if (idx->num_sp < expected_sp) return st;
+    const size_t num_sp = expected_sp;
     st.freivalds_ok = 1;
-    if (idx->num_chunks == 0 || K == 0) return st;
 
     xl_xpv4_sp_cand_t sp_cands[XL_XPV4_MAX_BF_SP];
-    int use_bf = (idx->num_sp <= XL_XPV4_MAX_BF_SP);
+    int use_bf = (num_sp <= XL_XPV4_MAX_BF_SP);
     if (use_bf) {
-        for (size_t sp = 0; sp < idx->num_sp; ++sp) {
+        for (size_t sp = 0; sp < num_sp; ++sp) {
             sp_cands[sp].ub = xl_xpv4_dual_ub_meta_prep(&idx->sp_meta[sp], qp);
             sp_cands[sp].sp = sp;
         }
-        xl_xpv4_sort_sp_desc(sp_cands, idx->num_sp);
+        xl_xpv4_sort_sp_desc(sp_cands, num_sp);
     }
 
-    float threshold = -1.0e30f;
+    float threshold = -INFINITY;
 
-    for (size_t ord = 0; ord < idx->num_sp; ++ord) {
+    for (size_t ord = 0; ord < num_sp; ++ord) {
         size_t sp;
         if (use_bf) {
             sp = sp_cands[ord].sp;
@@ -513,6 +538,7 @@ static inline xl_xpv4_topk_stats_t xl_xpv4_soa_topk(
         st.sp_opened++;
 
         size_t c_start = sp * (size_t)XL_XPV4_SP_CHUNKS;
+        if (c_start >= idx->num_chunks) continue;
         size_t c_end   = c_start + (size_t)XL_XPV4_SP_CHUNKS;
         if (c_end > idx->num_chunks) c_end = idx->num_chunks;
 
