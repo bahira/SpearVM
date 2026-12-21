@@ -8,6 +8,8 @@
 [![PyPI](https://img.shields.io/pypi/v/spur-math?color=3fb950&label=PyPI%20spur-math)](https://pypi.org/project/spur-math/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![C99 / AVX2 / AVX-512](https://img.shields.io/badge/C99-AVX2%20%2F%20AVX--512-6366f1.svg)](#)
+[![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Site-1f6feb?logo=github)](https://bahira.github.io/SpearVM/)
+[![SPUR-TERNLOG](https://img.shields.io/badge/SPUR--TERNLOG-299.38%20GG%2Fs%20(11.57x)-3fb950.svg)](#clean-room-milestones-2026-12-21)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
@@ -167,6 +169,40 @@ Quality numbers are final loss on the repo-docs corpus (44,290 chars, vocab 121)
 | FWHT | [`spur_math/fwht.py`](spur_math/fwht.py) | orthonormal fast Walsh-Hadamard transform |
 | PHOTON | [`spur_math/photon.py`](spur_math/photon.py) | full two-level hierarchy: chunk encoder, converter, local decoder, 3 losses |
 | Examples | [`examples/`](examples/) | training, serving, benches (`bench_kv`, `bench_rope`, `bench_linear_attn`, `bench_spec`, `bench_hybrid`, `bench_mla`, `bench_photon`, `bench_photon_full`, `bench_activations`, `bench_certified`, `bench_attn`, `bench_tokenizer`, `bench_scale`, `bench_xl`) |
+
+---
+
+---
+
+## Clean-Room Milestones (2026-12-21)
+
+Merged in [PR #11](https://github.com/bahira/SpearVM/pull/11) (`4fd6ec3`, all CI workflows green including `test_jit_bounds`, Windows `test_ternlog_jit`, and `arm64-neon`).
+
+```mermaid
+flowchart LR
+  Imm["3-input imm8 (0..255)"] --> C99["C99 Scalar (25.87 GG/s)"]
+  Imm --> SWAR["64-bit SWAR JIT (38.46 GG/s, 1.49x)"]
+  Imm --> EVEX["EVEX vpternlogd W^X JIT<br/>299.38 GG/s (11.57x, 0 B weights)"]
+```
+
+| Milestone | Measured Performance | Details |
+| :--- | :--- | :--- |
+| **`M4` `SPUR-TERNLOG` W^X JIT** | **`10.95 ms / 299.38 GG/s`** (`11.57×` vs C99 `126.67 ms`, `7.78×` vs SWAR `85.19 ms`) | 32-gate DAG, `200k` iters, `0 B` weights, `256/256 imm8` bit-exact, SysV + Win64 ABI-safe (Phase 3 run: `13.21 ms / 248.10 GG/s`; `MLP 32×32 f32` control: `132.39 ms / 1.51 MInf/s`) |
+| **`M9` `SPUR-KAN` (`N=1 048 576 f32`)** | **`LUT-KAN 256` AVX2: `3.67 ms` (`285.9 Mpts/s`, `59.0 dB`)** · **`Cubic-KAN 64`: `8.36 ms` (`125.5 Mpts/s`, `121.3 dB`)** | Compared against `TEX-KAN 8×8×8` CPU ref (`10.17 ms / 103.1 Mpts/s`) |
+| **`M10` `XPv4-ADAPTIVE`** | Needles **`20.5×–43.0×`** (`SOA3`) · Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | ABI `0x00040101u`, MD5 `10b5527a...` identical with `xeno` & `xeno-lang` |
+
+## XENO Ecosystem
+
+| Repository | Role | Live GitHub Pages |
+| :--- | :--- | :--- |
+| **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
+| **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v1.4.2 AI-native language → C99 / AVX-512 `vpternlogd` / CUDA `lop3` / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
+| **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
+| **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |
+| **[`bahira/kernel-forge`](https://github.com/bahira/kernel-forge)** | Certified minimax kernels (Bernstein + exact rational) & `KILO-PDF` `/FunctionType 4` | **[bahira.github.io/kernel-forge](https://bahira.github.io/kernel-forge/)** |
+| **[`bahira/xeno-kernel`](https://github.com/bahira/xeno-kernel)** | Bare-metal UEFI x86-64 microkernel decoding `XENO` containers (`xeno_core.h`) | **[bahira.github.io/xeno-kernel](https://bahira.github.io/xeno-kernel/)** |
 
 ---
 
