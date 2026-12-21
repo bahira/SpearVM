@@ -58,7 +58,10 @@ jobs:
               -o spur_math/spur_jit.dll src/spur.c -lm
           gcc -O3 -Iinclude -mavx2 -mfma -shared \
               -o bin/spur.dll src/spur.c -lm
-          PYTHONPATH=. python -m pytest tests/test_map.py tests/test_jit_pkg.py -v
+          gcc -O3 -mavx2 -mfma -Wall -Wextra -Werror -Iinclude \
+              tests/test_ternlog_jit.c -o bin/test_ternlog_jit.exe -lm
+          ./bin/test_ternlog_jit.exe
+          PYTHONPATH=. python -m pytest tests/test_map.py tests/test_jit_pkg.py tests/test_kan_and_ternlog.py -v
 
       - name: JIT x64 (Linux)
         if: runner.os == 'Linux'
@@ -68,7 +71,13 @@ jobs:
               -o spur_math/spur_jit.so src/spur_posix.c -lm
           gcc -O2 -mavx2 -mfma -fPIC -Iinclude -shared \
               -o bin/spur.so src/spur_posix.c -lm
-          PYTHONPATH=. python -m pytest tests/test_map.py tests/test_jit_pkg.py -v
+          gcc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Iinclude \
+              tests/test_jit_bounds.c src/spur_posix.c -o bin/test_jit_bounds -lm
+          ./bin/test_jit_bounds
+          gcc -O3 -mavx2 -mfma -Wall -Wextra -Werror -Iinclude \
+              tests/test_ternlog_jit.c -o bin/test_ternlog_jit -lm
+          ./bin/test_ternlog_jit
+          PYTHONPATH=. python -m pytest tests/test_map.py tests/test_jit_pkg.py tests/test_kan_and_ternlog.py -v
 
   linux-wheel:
     runs-on: ubuntu-latest

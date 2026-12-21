@@ -378,17 +378,21 @@ int main(void){
     ts=best_of5(run_vm1,&as);
 
     jit_build();
-    double aj=((double(*)(void))jb)();
+    double aj=0.0;
+    double tj=best_of5(run_jit,&aj);
     int jit_ok = fabs(aj-as) <= 1e-6*(fabs(as)+1.0);
 
     printf("\nnative  libm    : %8.2f ms  checksum %+.6f\n",tn,an);
     printf("VM exact (libm) : %8.2f ms  checksum %+.6f   (%.0f Mips, interprete)\n",te,ae,(double)N*IPS_FACTOR/te/1000);
     printf("VM SPEAR (turbo): %8.2f ms  checksum %+.6f   (%.0f Mips)\n",ts,as,(double)N*IPS_FACTOR/ts/1000);
-    printf("VM JIT x64      :    code genere + verifie  checksum %+.6f   verif interp: %s (non chronometre)\n",
-           aj, jit_ok?"OK":"FAIL");
+    printf("VM JIT x64 (W^X): %8.2f ms  checksum %+.6f   (%.0f Mips, verif interp: %s)\n",
+           tj, aj, (double)N*IPS_FACTOR/tj/1000, jit_ok?"OK":"FAIL");
     printf("\nVM turbo vs natif      : %s (x%.2f)\n", ts<tn?"PLUS VITE DANS LA VM":"plus lent", tn/ts);
+    printf("JIT x64  vs natif      : %s (x%.2f)\n", tj<tn?"PLUS VITE EN JIT":"plus lent", tn/tj);
+    printf("JIT x64  vs VM-exact   : x%.2f\n", te/tj);
+    printf("JIT x64  vs VM-turbo   : x%.2f\n", ts/tj);
     printf("turbo vs VM-exact      : x%.2f (gain coprocesseur)\n", te/ts);
-    printf("ecart checksum/n       : %+.2e (approx copro, cf. datasheet)\n",(as-an)/N);
+    printf("ecart checksum/n       : %+.2e (approx copro, lse2=fmax err<=ln2)\n",(as-an)/N);
     return 0;
 }
 
