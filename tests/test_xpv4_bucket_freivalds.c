@@ -214,10 +214,48 @@ int main(void) {
         }
     }
 
-    printf("D=%d N=%zu | BF=%.1f us | AoS=%.1f us (chunks=%zu/%zu) | SoA3=%.1f us (sp=%zu/%zu ch=%zu/%zu, %.1fx vs BF, %.1fx vs AoS) | Top8=%.1f us (sp=%zu/%zu ch=%zu/%zu) | Freivalds=PASS\n",
+    int used_flat_n = -1;
+    xl_xpv4_bucket_result_t r_adapt = xl_xpv4_soa_argmax_adaptive(&soa, &qp, &used_flat_n);
+    if (r_adapt.best_idx != bf_idx || r_adapt.best_acc != bf_acc || !r_adapt.freivalds_ok || used_flat_n != 0) {
+        fprintf(stderr, "FAIL: Adaptive needles mismatch (flat=%d ok=%d)\n", used_flat_n, r_adapt.freivalds_ok); return 1;
+    }
+
+    /* Adaptive flat-fallback gate on uniform tokens */
+    const size_t flat_n = 4096;
+    const size_t flat_ch = flat_n / (size_t)XL_XPV4_CHUNK_SZ;
+    const size_t flat_sp = flat_ch / (size_t)XL_XPV4_SP_CHUNKS;
+    int8_t *flat_pay = (int8_t *)malloc(flat_n * (size_t)XL_XPV4_D);
+    xl_xpv4_meta_t *flat_ch_m = (xl_xpv4_meta_t *)malloc(flat_ch * sizeof(xl_xpv4_meta_t));
+    xl_xpv4_meta_t *flat_sp_m = (xl_xpv4_meta_t *)malloc(flat_sp * sizeof(xl_xpv4_meta_t));
+    uint32_t frng = 0x13579BDFu;
+    for (size_t i = 0; i < flat_n * (size_t)XL_XPV4_D; ++i) {
+        frng ^= frng << 13; frng ^= frng >> 17; frng ^= frng << 5;
+        flat_pay[i] = (int8_t)((int)(frng % 255u) - 127);
+    }
+    for (size_t c = 0; c < flat_ch; ++c)
+        build_meta_from_rows(&flat_ch_m[c], flat_pay + c * (size_t)XL_XPV4_CHUNK_SZ * (size_t)XL_XPV4_D, (size_t)XL_XPV4_CHUNK_SZ, scale);
+    for (size_t sp = 0; sp < flat_sp; ++sp)
+        build_meta_from_rows(&flat_sp_m[sp], flat_pay + sp * (size_t)XL_XPV4_SP_SZ * (size_t)XL_XPV4_D, (size_t)XL_XPV4_SP_SZ, scale);
+    size_t fbf_idx = 0; int64_t fbf_acc = INT64_MIN; float fbf_sc = -INFINITY;
+    for (size_t tok = 0; tok < flat_n; ++tok) {
+        int64_t acc = xl_bucket_dot_i8_i16_exact(flat_pay + tok * (size_t)XL_XPV4_D, q_i16);
+        float sc = (float)acc * factor;
+        if (sc > fbf_sc) { fbf_sc = sc; fbf_acc = acc; fbf_idx = tok; }
+    }
+    xl_xpv4_soa_index_t flat_soa = { flat_sp_m, flat_ch_m, flat_pay, flat_ch, flat_sp };
+    int used_flat_u = -1;
+    xl_xpv4_bucket_result_t r_flat = xl_xpv4_soa_argmax_adaptive(&flat_soa, &qp, &used_flat_u);
+    if (r_flat.best_idx != fbf_idx || r_flat.best_acc != fbf_acc || !r_flat.freivalds_ok || used_flat_u != 1) {
+        fprintf(stderr, "FAIL: Adaptive uniform mismatch (flat=%d ok=%d idx=%zu/%zu)\n",
+                used_flat_u, r_flat.freivalds_ok, r_flat.best_idx, fbf_idx); return 1;
+    }
+    free(flat_sp_m); free(flat_ch_m); free(flat_pay);
+
+    printf("D=%d N=%zu | BF=%.1f us | AoS=%.1f us (chunks=%zu/%zu) | SoA3=%.1f us (sp=%zu/%zu ch=%zu/%zu, %.1fx vs BF, %.1fx vs AoS) | Top8=%.1f us (sp=%zu/%zu ch=%zu/%zu) | Adaptive=PASS (flat=%d/%d) | Freivalds=PASS\n",
            XL_XPV4_D, num_tokens, t_bf / 1e3, t_aos / 1e3, r_aos.chunks_opened, num_chunks,
            t_soa / 1e3, r_soa.sp_opened, num_sp, r_soa.chunks_opened, num_chunks,
-           t_bf / t_soa, t_aos / t_soa, t_topk / 1e3, tk_st.sp_opened, num_sp, tk_st.chunks_opened, num_chunks);
+           t_bf / t_soa, t_aos / t_soa, t_topk / 1e3, tk_st.sp_opened, num_sp, tk_st.chunks_opened, num_chunks,
+           used_flat_n, used_flat_u);
 
     free(all_accs); free(aos); free(sp_meta); free(ch_meta); free(payload);
     return 0;
