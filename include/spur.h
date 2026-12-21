@@ -61,6 +61,15 @@ void spv2_batch_sigmoid(const double* x, double* out, long long n);
 double spv2_gelu_quintic(double x);
 void   spv2_batch_gelu_quintic(const double* x, double* out, long long n);
 
+/* ---- M9: SPUR-KAN (AVX2+FMA gather) & TEX-KAN CPU trilinear baseline ---- */
+void spur_kan_lut_f32(const float* x, const float* lut, int n_bins,
+                      float x_lo, float x_hi, float* out, long long n);
+void spur_kan_cubic_f32(const float* x, const float* c0, const float* c1,
+                        const float* c2, const float* c3, int n_seg,
+                        float x_lo, float x_hi, float* out, long long n);
+void spur_kan_tex3d_ref_f32(const float* qx, const float* qy, const float* qz,
+                            const float* vol, int dim, float* out, long long n);
+
 #ifdef __cplusplus
 }
 #endif
