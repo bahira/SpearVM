@@ -581,4 +581,192 @@ static inline xl_xpv4_topk_stats_t xl_xpv4_soa_topk(
     return st;
 }
 
+/* --- M10: XPv4-ADAPTIVE (probe top P<=2 SPs; fall back to sequential linear scan if pruning < 12.5%) --- */
+
+static inline xl_xpv4_bucket_result_t xl_xpv4_flat_argmax_i8_i16(
+    const int8_t *payload,
+    size_t num_tokens,
+    const xl_xpv4_query_prep_t *qp,
+    float key_scale
+) {
+    xl_xpv4_bucket_result_t res;
+    res.best_acc = INT64_MIN;
+    res.best_score = -INFINITY;
+    res.best_idx = 0;
+    res.sp_opened = 0;
+    res.chunks_opened = 0;
+    res.freivalds_ok = 0;
+    if (!qp) return res;
+    if (num_tokens == 0) {
+        res.freivalds_ok = 1;
+        return res;
+    }
+    if (!payload) return res;
+
+    const float factor = (qp->q_scale * key_scale) * qp->inv_sqrt_d;
+    int has_best = 0;
+    for (size_t tok = 0; tok < num_tokens; ++tok) {
+        const int8_t *kt = payload + tok * (size_t)XL_XPV4_D;
+        int64_t acc = xl_bucket_dot_i8_i16_exact(kt, qp->q_i16);
+        float score = (float)acc * factor;
+        if (!has_best || score > res.best_score) {
+            has_best = 1;
+            res.best_score = score;
+            res.best_acc = acc;
+            res.best_idx = tok;
+        }
+    }
+    res.chunks_opened = (num_tokens + (size_t)XL_XPV4_CHUNK_SZ - 1u) / (size_t)XL_XPV4_CHUNK_SZ;
+    res.sp_opened = (res.chunks_opened + (size_t)XL_XPV4_SP_CHUNKS - 1u) / (size_t)XL_XPV4_SP_CHUNKS;
+    const int8_t *win_k = payload + res.best_idx * (size_t)XL_XPV4_D;
+    res.freivalds_ok = xl_freivalds_verify_dot(win_k, qp->q_i16, res.best_acc);
+    return res;
+}
+
+static inline xl_xpv4_bucket_result_t xl_xpv4_soa_argmax_adaptive(
+    const xl_xpv4_soa_index_t *idx,
+    const xl_xpv4_query_prep_t *qp,
+    int *out_used_flat
+) {
+    if (out_used_flat) *out_used_flat = 0;
+    xl_xpv4_bucket_result_t res;
+    res.best_acc = INT64_MIN;
+    res.best_score = -INFINITY;
+    res.best_idx = 0;
+    res.sp_opened = 0;
+    res.chunks_opened = 0;
+    res.freivalds_ok = 0;
+    if (!idx || !qp) return res;
+    if (idx->num_chunks == 0) {
+        res.freivalds_ok = 1;
+        return res;
+    }
+    if (!idx->sp_meta || !idx->chunk_meta || !idx->k_payload) return res;
+    const size_t expected_sp = (idx->num_chunks + (size_t)XL_XPV4_SP_CHUNKS - 1u) / (size_t)XL_XPV4_SP_CHUNKS;
+    if (idx->num_sp < expected_sp) return res;
+    const size_t num_sp = expected_sp;
+
+    xl_xpv4_sp_cand_t sp_cands[XL_XPV4_MAX_BF_SP];
+    int use_bf = (num_sp <= XL_XPV4_MAX_BF_SP);
+    if (!use_bf) {
+        return xl_xpv4_soa_argmax(idx, qp);
+    }
+    for (size_t sp = 0; sp < num_sp; ++sp) {
+        sp_cands[sp].ub = xl_xpv4_dual_ub_meta_prep(&idx->sp_meta[sp], qp);
+        sp_cands[sp].sp = sp;
+    }
+    xl_xpv4_sort_sp_desc(sp_cands, num_sp);
+
+    const size_t P = (num_sp < 2u) ? num_sp : 2u;
+    size_t probed_sp[2] = { SIZE_MAX, SIZE_MAX };
+    size_t tested_probe = 0;
+    size_t pruned_probe = 0;
+    int has_best = 0;
+
+    for (size_t ord = 0; ord < P; ++ord) {
+        size_t sp = sp_cands[ord].sp;
+        float sp_ub = sp_cands[ord].ub;
+        probed_sp[ord] = sp;
+        size_t c_start = sp * (size_t)XL_XPV4_SP_CHUNKS;
+        if (c_start >= idx->num_chunks) continue;
+        size_t c_end = c_start + (size_t)XL_XPV4_SP_CHUNKS;
+        if (c_end > idx->num_chunks) c_end = idx->num_chunks;
+
+        if (has_best && sp_ub < res.best_score) {
+            tested_probe += (c_end - c_start);
+            pruned_probe += (c_end - c_start);
+            continue;
+        }
+        res.sp_opened++;
+        for (size_t c_idx = c_start; c_idx < c_end; ++c_idx) {
+            const xl_xpv4_meta_t *cm = &idx->chunk_meta[c_idx];
+            tested_probe++;
+            float c_ub = xl_xpv4_dual_ub_meta_prep(cm, qp);
+            if (has_best && c_ub < res.best_score) {
+                pruned_probe++;
+                continue;
+            }
+            res.chunks_opened++;
+            const float factor = (qp->q_scale * cm->scale) * qp->inv_sqrt_d;
+            const int8_t *base = idx->k_payload + c_idx * (size_t)XL_XPV4_CHUNK_SZ * (size_t)XL_XPV4_D;
+            for (int t = 0; t < XL_XPV4_CHUNK_SZ; ++t) {
+                const int8_t *kt = base + (size_t)t * (size_t)XL_XPV4_D;
+                int64_t acc = xl_bucket_dot_i8_i16_exact(kt, qp->q_i16);
+                float score = (float)acc * factor;
+                if (!has_best || score > res.best_score) {
+                    has_best = 1;
+                    res.best_score = score;
+                    res.best_acc = acc;
+                    res.best_idx = c_idx * (size_t)XL_XPV4_CHUNK_SZ + (size_t)t;
+                }
+            }
+        }
+    }
+
+    if (num_sp > P && pruned_probe * 8u < tested_probe) {
+        /* Pruning < 12.5%: switch to sequential flat scan over unvisited super-pages */
+        if (out_used_flat) *out_used_flat = 1;
+        for (size_t sp = 0; sp < num_sp; ++sp) {
+            if (sp == probed_sp[0] || sp == probed_sp[1]) continue;
+            size_t c_start = sp * (size_t)XL_XPV4_SP_CHUNKS;
+            if (c_start >= idx->num_chunks) continue;
+            size_t c_end = c_start + (size_t)XL_XPV4_SP_CHUNKS;
+            if (c_end > idx->num_chunks) c_end = idx->num_chunks;
+            res.sp_opened++;
+            for (size_t c_idx = c_start; c_idx < c_end; ++c_idx) {
+                const float factor = (qp->q_scale * idx->chunk_meta[c_idx].scale) * qp->inv_sqrt_d;
+                const int8_t *base = idx->k_payload + c_idx * (size_t)XL_XPV4_CHUNK_SZ * (size_t)XL_XPV4_D;
+                res.chunks_opened++;
+                for (int t = 0; t < XL_XPV4_CHUNK_SZ; ++t) {
+                    const int8_t *kt = base + (size_t)t * (size_t)XL_XPV4_D;
+                    int64_t acc = xl_bucket_dot_i8_i16_exact(kt, qp->q_i16);
+                    float score = (float)acc * factor;
+                    if (!has_best || score > res.best_score) {
+                        has_best = 1;
+                        res.best_score = score;
+                        res.best_acc = acc;
+                        res.best_idx = c_idx * (size_t)XL_XPV4_CHUNK_SZ + (size_t)t;
+                    }
+                }
+            }
+        }
+    } else {
+        /* Pruning >= 12.5%: continue best-first SoA3 */
+        for (size_t ord = P; ord < num_sp; ++ord) {
+            size_t sp = sp_cands[ord].sp;
+            float sp_ub = sp_cands[ord].ub;
+            if (has_best && sp_ub < res.best_score) break;
+            res.sp_opened++;
+            size_t c_start = sp * (size_t)XL_XPV4_SP_CHUNKS;
+            if (c_start >= idx->num_chunks) continue;
+            size_t c_end = c_start + (size_t)XL_XPV4_SP_CHUNKS;
+            if (c_end > idx->num_chunks) c_end = idx->num_chunks;
+            for (size_t c_idx = c_start; c_idx < c_end; ++c_idx) {
+                const xl_xpv4_meta_t *cm = &idx->chunk_meta[c_idx];
+                float c_ub = xl_xpv4_dual_ub_meta_prep(cm, qp);
+                if (has_best && c_ub < res.best_score) continue;
+                res.chunks_opened++;
+                const float factor = (qp->q_scale * cm->scale) * qp->inv_sqrt_d;
+                const int8_t *base = idx->k_payload + c_idx * (size_t)XL_XPV4_CHUNK_SZ * (size_t)XL_XPV4_D;
+                for (int t = 0; t < XL_XPV4_CHUNK_SZ; ++t) {
+                    const int8_t *kt = base + (size_t)t * (size_t)XL_XPV4_D;
+                    int64_t acc = xl_bucket_dot_i8_i16_exact(kt, qp->q_i16);
+                    float score = (float)acc * factor;
+                    if (!has_best || score > res.best_score) {
+                        has_best = 1;
+                        res.best_score = score;
+                        res.best_acc = acc;
+                        res.best_idx = c_idx * (size_t)XL_XPV4_CHUNK_SZ + (size_t)t;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!has_best) return res;
+    const int8_t *win_k = idx->k_payload + res.best_idx * (size_t)XL_XPV4_D;
+    res.freivalds_ok = xl_freivalds_verify_dot(win_k, qp->q_i16, res.best_acc);
+    return res;
+}
+
 #endif
