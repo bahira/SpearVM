@@ -501,6 +501,28 @@ footer a { color: var(--text-muted); }
   </div>
 </section>
 
+<section id="loop-lflash">
+  <h2>Speculative Tree &amp; Looped-LLM LFlash (2026-12-22)</h2>
+  <p class="sec-lead">Pure-NumPy speculative decoding and identity-preserving looped-LLM primitives (<code>5c5c8ba</code>, CI <code>50974688088</code> 4/4 green).</p>
+  <div class="grid-3">
+    <div class="card">
+      <h3>Zero-Init Loop Retrofit</h3>
+      <div class="pill-row"><span class="pill ok">max_abs_diff = 0.0</span><span class="pill info">4 modes</span></div>
+      <p><code>spur_math/loop_spec.py</code>: <code>LoopedMiniLM</code> &amp; <code>retrofit_dense_to_looped</code> across <code>residual</code>, <code>token_gates</code>, <code>lora_rank</code>, and Inkling-style <code>restart</code> topologies (<code>per_loop</code> / <code>last_loop</code> KV).</p>
+    </div>
+    <div class="card">
+      <h3>Split-Resume &amp; LFlash</h3>
+      <div class="pill-row"><span class="pill ok">Lossless</span><span class="pill purp">186 visits saved</span></div>
+      <p>Exact <code>run_loops(0, k) &rarr; run_loops(k, R)</code> equivalence (<code>0.0</code> diff), <code>LFlashModeChooser</code> bandit, <code>segmented_block_attention</code>, and 2-stage <code>spec_lflash_{greedy,sample}</code>.</p>
+    </div>
+    <div class="card">
+      <h3>DFlash2 Tree Decode</h3>
+      <div class="pill-row"><span class="pill ok">76/76 pytest</span><span class="pill warn">1ecfd46</span></div>
+      <p><code>spur_math/spec_decode.py</code>: dynamic draft trees, vocab shortlist, greedy/rejection tree verification, and rollback-safe KV branch commit.</p>
+    </div>
+  </div>
+</section>
+
 <section id="limits">
   <div class="limits">
     <h3>Honest Limits</h3>
@@ -514,7 +536,7 @@ footer a { color: var(--text-muted); }
 </section>
 
     <footer>
-      <div><strong>SpearVM</strong> &middot; Updated <code>2026-12-21</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
+      <div><strong>SpearVM</strong> &middot; Updated <code>2026-12-22</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
       <div>
         <a href="https://github.com/bahira/SpearVM">Source on GitHub</a>
         &middot; <a href="https://bahira.github.io/">Ecosystem Hub</a>

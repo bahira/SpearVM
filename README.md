@@ -190,6 +190,8 @@ flowchart LR
 | **`M4` `SPUR-TERNLOG` W^X JIT** | **`10.95 ms / 299.38 GG/s`** (`11.57×` vs C99 `126.67 ms`, `7.78×` vs SWAR `85.19 ms`) | 32-gate DAG, `200k` iters, `0 B` weights, `256/256 imm8` bit-exact, SysV + Win64 ABI-safe (Phase 3 run: `13.21 ms / 248.10 GG/s`; `MLP 32×32 f32` control: `132.39 ms / 1.51 MInf/s`) |
 | **`M9` `SPUR-KAN` (`N=1 048 576 f32`)** | **`LUT-KAN 256` AVX2: `3.67 ms` (`285.9 Mpts/s`, `59.0 dB`)** · **`Cubic-KAN 64`: `8.36 ms` (`125.5 Mpts/s`, `121.3 dB`)** | Compared against `TEX-KAN 8×8×8` CPU ref (`10.17 ms / 103.1 Mpts/s`) |
 | **`M10` `XPv4-ADAPTIVE`** | Needles **`20.5×–43.0×`** (`SOA3`) · Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | ABI `0x00040101u`, MD5 `10b5527a...` identical with `xeno` & `xeno-lang` |
+| **DFlash2 Speculative Tree** (`1ecfd46`, 2026-12-22) | Exact greedy/rejection tree verification | `spur_math/spec_decode.py` — dynamic draft trees, vocab shortlist, rollback-safe KV commit |
+| **`SimpleLoop` & Lossless LFlash** (`5c5c8ba`, 2026-12-22) | **`max_abs_diff = 0.0`** zero-init & split-resume · **`deep_loop_visits_saved = 186`** (`bad_draft`) · **`76/76`** pytest | `spur_math/loop_spec.py` — `LoopedMiniLM`, `RetrofittedLoopedMiniGPT` (`residual`/`token_gates`/`lora_rank`/`restart`), `LFlashModeChooser`, `segmented_block_attention`, 2-stage `spec_lflash_{greedy,sample}` (CI `50974688088` `4/4 PASS`) |
 
 ## XENO Ecosystem
 

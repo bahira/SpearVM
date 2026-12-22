@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- **2026-12-22 — `SimpleLoop` retrofit, split-resume & lossless 2-stage LFlash (`5c5c8ba`)**: added `spur_math/loop_spec.py` and `tests/test_loop_spec.py` (`LoopedMiniLM`, `RetrofittedLoopedMiniGPT`, `residual`/`token_gates`/`lora_rank`/`restart` modes with `max_abs_diff = 0.0` zero-init identity, exact `run_loops` split-resume, `LFlashModeChooser`, `segmented_block_attention`, and lossless `spec_lflash_{greedy,sample}` with `deep_loop_visits_saved = 186` on `bad_draft`). `pytest` `76/76 PASS` (55.54s), Shift-Left `errors=0 warnings=0`, CI `50974688088` `4/4 PASS`, Pages `50974686941` `PASS`.
+- **2026-12-22 — DFlash2 speculative tree decode (`1ecfd46`)**: extended `spur_math/spec_decode.py` with dynamic draft trees, vocab shortlist, greedy/sampled tree verification, and rollback-safe KV branch commit.
 - **Cas d'usage concrets** (`examples/usecases/`, `docs/USECASES.md`) sur données réelles sklearn, sans téléchargement :
   1) entraînement MLP digits : SpearVM 0,43 s contre PyTorch 0,73 s, même précision (0,9844) ;
   2) diagnostic breast cancer en validation croisée : la régression logistique gagne, le MLP n'apporte rien (documenté) ;
