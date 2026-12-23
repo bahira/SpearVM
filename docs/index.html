@@ -431,7 +431,7 @@ footer a { color: var(--text-muted); }
   <h1>W^X JIT Kernels at <span class="grad">299.38 GGates/s</span> on Plain CPU</h1>
   <p class="hero-sub">
     Vectorized transcendental math, tiled matmul, MiniGPT with KV cache, <strong>SPUR-64 W^X JIT</strong>,
-    <strong>SPUR-TERNLOG (M4)</strong> EVEX <code>vpternlogd</code> JIT (0 B weights), <strong>SPUR-KAN (M9)</strong>, and <strong>XPv4-ADAPTIVE (M10)</strong>.
+    <strong>SPUR-TERNLOG (M4)</strong> EVEX <code>vpternlogd</code> JIT (0 B weights), <strong>SPUR-KAN (M9)</strong>, <strong>XPv4-ADAPTIVE (M10)</strong>, and <strong>143 vendored champions</strong> (<code>spur-math 0.5.7</code>).
   </p>
   <div class="cta-row">
     <a class="btn btn-primary" href="https://github.com/bahira/SpearVM">GitHub Repository</a>
@@ -530,13 +530,13 @@ footer a { color: var(--text-muted); }
       <li><strong><code>SPUR-64</code> <code>lse2</code> approximation:</strong> <code>spur_k_lse2</code> computes <code>fmax(a, b)</code> rather than exact <code>logaddexp(a, b)</code> (max error <code>ln 2 &approx; 0.69315</code>), shifting the benchmark checksum by <code>-43%</code> vs native <code>libm</code>.</li>
       <li><strong>Matmul vs BLAS at scale:</strong> At <code>512&times;512</code> calm, SpearVM hits <code>33.29</code> vs <code>23.24</code> GFLOPS (<code>2.80</code> loaded); at <code>2048&times;2048</code> it trails tuned BLAS (<code>23.98&ndash;28.90</code> vs <code>78.09&ndash;97.54</code> GFLOPS).</li>
       <li><strong><code>MLP 32&times;32 f32</code> control:</strong> Logic-gate throughput (<code>299.38 GG/s</code>) is NOT equivalent to dense float inference (control MLP runs at <code>132.39 ms / 1.51 MInf/s</code>).</li>
-      <li><strong>PyPI 0.5.3 stale:</strong> Install via <code>python build_package.py --install</code> until a new release publishes the native C sources.</li>
+      <li><strong>PyPI 0.5.3 stale (repo is <code>0.5.7</code>):</strong> Install via <code>python build_package.py --install</code> until a new release publishes the native C sources and synced 143 champions.</li>
     </ul>
   </div>
 </section>
 
     <footer>
-      <div><strong>SpearVM</strong> &middot; Updated <code>2026-12-22</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
+      <div><strong>SpearVM</strong> &middot; Updated <code>2026-12-23</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
       <div>
         <a href="https://github.com/bahira/SpearVM">Source on GitHub</a>
         &middot; <a href="https://bahira.github.io/">Ecosystem Hub</a>
