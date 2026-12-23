@@ -33,7 +33,7 @@ The interesting part is not raw speed. It is that a full training and serving pa
 pip install spur-math
 ```
 
-PyPI 0.5.3 may fail to import on Linux due to missing native sources. Build from this repository instead:
+Current repository version is **`0.5.7`** (with **143** vendored `superspear` champions + restored `M9` KAN kernels). PyPI 0.5.3 may fail to import on Linux due to missing native sources; build from this repository instead:
 
 ```sh
 python build_package.py --install
