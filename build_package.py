@@ -13,6 +13,9 @@ PKG = os.path.join(ROOT, "spur_math")
 
 CC = os.environ.get("CC", "gcc")
 FLAGS = ["-O3", "-mavx2", "-mfma", "-fopenmp", "-shared"]
+# win32: static-link libgomp/libgcc/libwinpthread so the wheel has no DLL
+# dependencies beyond the universal CRT (0.5.4 win wheel import failed otherwise).
+WIN_STATIC = ["-static-libgcc", "-Wl,-Bstatic", "-lgomp", "-lwinpthread", "-Wl,-Bdynamic"]
 SRC = os.path.join(ROOT, "src", "spur_kernels.c")
 
 
@@ -22,6 +25,8 @@ def compile_native():
     else:
         out = os.path.join(PKG, "libspur_kernels.so")
     cmd = [CC] + FLAGS + ["-o", out, SRC, "-lm"]
+    if sys.platform == "win32":
+        cmd += WIN_STATIC
     print("[build]", " ".join(cmd))
     subprocess.check_call(cmd)
     print("[ok]", out)

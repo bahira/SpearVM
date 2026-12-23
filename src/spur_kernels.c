@@ -323,6 +323,25 @@ void spur_batch_tanh(const double* x,double* out,long long n){
     }
 }
 
+/* ================= CHAMPIONS v3 (2026-12-23) =================
+ * fast_tanh_lock_c4: f64 Linf(R)=6.71e-4, f(+-4)=+-1 exact -> SiLU/Sigmoid/gauss bornes sur R.
+ * fast_tanh_free_c4: f64 Linf(R)=4.19e-4 (gauss), SiLU diverge hors clamp (garder LOCK pour activations).
+ * fast_gelu_deg5_exact_tail: f64 Linf(R)=7.9e-3, queues GELU(+inf)=x / GELU(-inf)=0 exactes, bias=0.
+ * Coefficients verifies float32 AVX2 (CHAMPIONS.md v3). */
+static inline double fast_tanh_lock_c4(double x){
+    double y=x<-4.0?-4.0:(x>4.0?4.0:x), y2=y*y;
+    return (y*(0.997785089857+0.077401669379*y2))/(1.0+y2*(0.405481709821+0.005691952510*y2));
+}
+static inline double fast_tanh_free_c4(double x){
+    double y=x<-4.0?-4.0:(x>4.0?4.0:x), y2=y*y;
+    return (y*(0.998287988724+0.079415299605*y2))/(1.0+y2*(0.408552951967+0.006026139658*y2));
+}
+static inline double fast_gelu_deg5_exact_tail(double x){
+    double t=0.1809423727*x+0.5000047449; t=t<0.0?0.0:(t>1.0?1.0:t);
+    return x*t*(0.3209690769+t*(-3.8141810896+t*(22.0466862069+t*(-29.2556374973+11.7021633031*t))));
+}
+/* sigmoid/silu bornes via LOCK: sigmoid=0.5+0.5*fast_tanh_lock_c4(x/2); silu=x*sigmoid(x). */
+
 /* ================= LSE2 (hard-max) ================= */
 void spur_batch_lse2(const double* a,const double* b,double* out,long long n){
     long long vec=n&~3LL;
