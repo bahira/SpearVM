@@ -323,6 +323,25 @@ void spur_batch_tanh(const double* x,double* out,long long n){
     }
 }
 
+/* ================= CHAMPIONS v3 (2026-12-23) =================
+ * fast_tanh_lock_c4: f64 Linf(R)=6.71e-4, f(+-4)=+-1 exact -> SiLU/Sigmoid/gauss bornes sur R.
+ * fast_tanh_free_c4: f64 Linf(R)=4.19e-4 (gauss), SiLU diverge hors clamp (garder LOCK pour activations).
+ * fast_gelu_deg5_exact_tail: f64 Linf(R)=7.9e-3, queues GELU(+inf)=x / GELU(-inf)=0 exactes, bias=0.
+ * Coefficients verifies float32 AVX2 (CHAMPIONS.md v3). */
+static inline double fast_tanh_lock_c4(double x){
+    double y=x<-4.0?-4.0:(x>4.0?4.0:x), y2=y*y;
+    return (y*(0.997785089857+0.077401669379*y2))/(1.0+y2*(0.405481709821+0.005691952510*y2));
+}
+static inline double fast_tanh_free_c4(double x){
+    double y=x<-4.0?-4.0:(x>4.0?4.0:x), y2=y*y;
+    return (y*(0.998287988724+0.079415299605*y2))/(1.0+y2*(0.408552951967+0.006026139658*y2));
+}
+static inline double fast_gelu_deg5_exact_tail(double x){
+    double t=0.1809423727*x+0.5000047449; t=t<0.0?0.0:(t>1.0?1.0:t);
+    return x*t*(0.3209690769+t*(-3.8141810896+t*(22.0466862069+t*(-29.2556374973+11.7021633031*t))));
+}
+/* sigmoid/silu bornes via LOCK: sigmoid=0.5+0.5*fast_tanh_lock_c4(x/2); silu=x*sigmoid(x). */
+
 /* ================= LSE2 (hard-max) ================= */
 void spur_batch_lse2(const double* a,const double* b,double* out,long long n){
     long long vec=n&~3LL;
@@ -1853,130 +1872,4 @@ long long spur_dot_i16_i8(const short* a,const signed char* b,long long n){
     long long s=0;
     for(long long i=0;i<n;i++) s+=(long long)a[i]*(long long)b[i];
     return s;
-}
-
-/* ============= M9: SPUR-KAN (LUT-KAN / Cubic-KAN) vs TEX-KAN baseline =======
-   Portable AVX2+FMA gather implementations (scalar fallback when !__AVX2__). */
-void spur_kan_lut_f32(
-    const float* x,
-    const float* lut,
-    int n_bins,
-    float x_lo,
-    float x_hi,
-    float* out,
-    long long n
-){
-    if(!x || !lut || !out || n <= 0 || n_bins < 2 || x_hi <= x_lo) return;
-    const float scale = (float)(n_bins - 1) / (x_hi - x_lo);
-    const float max_u = (float)(n_bins - 2);
-    long long i = 0;
-#ifdef __AVX2__
-    const __m256 v_lo = _mm256_set1_ps(x_lo);
-    const __m256 v_sc = _mm256_set1_ps(scale);
-    const __m256 v_z  = _mm256_setzero_ps();
-    const __m256 v_mx = _mm256_set1_ps(max_u);
-    const __m256i v_one = _mm256_set1_epi32(1);
-    for(; i + 8 <= n; i += 8){
-        __m256 vx = _mm256_loadu_ps(x + i);
-        __m256 u  = _mm256_mul_ps(_mm256_sub_ps(vx, v_lo), v_sc);
-        u = _mm256_min_ps(_mm256_max_ps(u, v_z), v_mx);
-        __m256 uf = _mm256_floor_ps(u);
-        __m256 t  = _mm256_sub_ps(u, uf);
-        __m256i idx0 = _mm256_cvttps_epi32(uf);
-        __m256i idx1 = _mm256_add_epi32(idx0, v_one);
-        __m256 y0 = _mm256_i32gather_ps(lut, idx0, 4);
-        __m256 y1 = _mm256_i32gather_ps(lut, idx1, 4);
-        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(t, _mm256_sub_ps(y1, y0), y0));
-    }
-#endif
-    for(; i < n; i++){
-        float u = (x[i] - x_lo) * scale;
-        if(u < 0.0f) u = 0.0f;
-        if(u > max_u) u = max_u;
-        int idx = (int)u;
-        float t = u - (float)idx;
-        out[i] = lut[idx] + t * (lut[idx + 1] - lut[idx]);
-    }
-}
-
-void spur_kan_cubic_f32(
-    const float* x,
-    const float* c0,
-    const float* c1,
-    const float* c2,
-    const float* c3,
-    int n_seg,
-    float x_lo,
-    float x_hi,
-    float* out,
-    long long n
-){
-    if(!x || !c0 || !c1 || !c2 || !c3 || !out || n <= 0 || n_seg < 1 || x_hi <= x_lo) return;
-    const float scale = (float)n_seg / (x_hi - x_lo);
-    const float max_u = (float)n_seg;
-    const int max_idx = n_seg - 1;
-    long long i = 0;
-#ifdef __AVX2__
-    const __m256 v_lo = _mm256_set1_ps(x_lo);
-    const __m256 v_sc = _mm256_set1_ps(scale);
-    const __m256 v_z  = _mm256_setzero_ps();
-    const __m256 v_mx = _mm256_set1_ps(max_u);
-    const __m256i v_mi = _mm256_set1_epi32(max_idx);
-    for(; i + 8 <= n; i += 8){
-        __m256 vx = _mm256_loadu_ps(x + i);
-        __m256 u  = _mm256_mul_ps(_mm256_sub_ps(vx, v_lo), v_sc);
-        u = _mm256_min_ps(_mm256_max_ps(u, v_z), v_mx);
-        __m256i idx = _mm256_min_epi32(_mm256_cvttps_epi32(u), v_mi);
-        __m256 t = _mm256_sub_ps(u, _mm256_cvtepi32_ps(idx));
-        __m256 a0 = _mm256_i32gather_ps(c0, idx, 4);
-        __m256 a1 = _mm256_i32gather_ps(c1, idx, 4);
-        __m256 a2 = _mm256_i32gather_ps(c2, idx, 4);
-        __m256 a3 = _mm256_i32gather_ps(c3, idx, 4);
-        __m256 r = _mm256_fmadd_ps(a3, t, a2);
-        r = _mm256_fmadd_ps(r, t, a1);
-        r = _mm256_fmadd_ps(r, t, a0);
-        _mm256_storeu_ps(out + i, r);
-    }
-#endif
-    for(; i < n; i++){
-        float u = (x[i] - x_lo) * scale;
-        if(u < 0.0f) u = 0.0f;
-        if(u > max_u) u = max_u;
-        int idx = (int)u;
-        if(idx > max_idx) idx = max_idx;
-        float t = u - (float)idx;
-        out[i] = ((c3[idx] * t + c2[idx]) * t + c1[idx]) * t + c0[idx];
-    }
-}
-
-void spur_kan_tex3d_ref_f32(
-    const float* qx,
-    const float* qy,
-    const float* qz,
-    const float* vol,
-    int dim,
-    float* out,
-    long long n
-){
-    if(!qx || !qy || !qz || !vol || !out || n <= 0 || dim < 2) return;
-    const float max_c = (float)(dim - 1) - 1e-6f;
-    const int d2 = dim * dim;
-    for(long long i = 0; i < n; i++){
-        float fx = qx[i] * (float)(dim - 1);
-        float fy = qy[i] * (float)(dim - 1);
-        float fz = qz[i] * (float)(dim - 1);
-        if(fx < 0.0f) fx = 0.0f; else if(fx > max_c) fx = max_c;
-        if(fy < 0.0f) fy = 0.0f; else if(fy > max_c) fy = max_c;
-        if(fz < 0.0f) fz = 0.0f; else if(fz > max_c) fz = max_c;
-        int x0 = (int)fx, y0 = (int)fy, z0 = (int)fz;
-        float tx = fx - (float)x0, ty = fy - (float)y0, tz = fz - (float)z0;
-        const float* base = vol + z0 * d2 + y0 * dim + x0;
-        float c00 = base[0]          + tx * (base[1]          - base[0]);
-        float c10 = base[dim]        + tx * (base[dim + 1]    - base[dim]);
-        float c01 = base[d2]         + tx * (base[d2 + 1]     - base[d2]);
-        float c11 = base[d2 + dim]   + tx * (base[d2 + dim + 1] - base[d2 + dim]);
-        float c0 = c00 + ty * (c10 - c00);
-        float c1 = c01 + ty * (c11 - c01);
-        out[i] = c0 + tz * (c1 - c0);
-    }
 }
