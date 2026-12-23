@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install --upgrade "setuptools>=77" build wheel auditwheel
+      - run: pip install --upgrade "setuptools>=77" build wheel auditwheel patchelf
       - run: |
           gcc -O3 -mavx2 -mfma -fopenmp -fPIC -shared -o spur_math/libspur_kernels.so src/spur_kernels.c -lm
           python -m build --wheel --no-isolation
