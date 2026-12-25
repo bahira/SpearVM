@@ -75,3 +75,11 @@ Status is has / partial / missing **in SpearVM**.
 
 Not verified here: nothing was executed, the numbers are the repo's own; the
 SpearVM statuses rest on grep plus the files cited, not a full audit.
+
+## Ported into SpearVM (2026-12-25)
+
+- **Histogram softmax (`J-10`)**: `spur_math/histogram_softmax.py` (`ResidualQuantIndex`, exact vs brute force `O(N)` reference).
+- **Exact Top7-3Bit ratio predictor (`N-09` analog)**: `predict_top7_ratio` in `spur_math/bf16_codec.py` (exact byte match against `compressed_size(compress(x))`).
+- **Procrustes + adjoint query + P8 boilerplate strip**: `spur_math/closed_forms.py` (`procrustes_align`, `adjoint_query`, `strip_boilerplate_mean_pool`).
+- **Exact closed forms (`J-38`)**: `spur_math/closed_forms.py` (`e8_roots`, Conway-Sloane `project_e8`, `eigvalsh_3x3_cardano`, `wasserstein1_1d`).
+- **Exact-only election & flat-score regression (`I-09` / `N-06`)**: `tests/test_experiments_salvage.py`.

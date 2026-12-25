@@ -115,3 +115,37 @@ def compressed_size(p):
                + np.asarray(p["sign_mant"]).nbytes
                + np.asarray(p["escape"]).nbytes
                + len(p["lut"]))
+
+
+def predict_top7_ratio(x):
+    """Exact analytic Top7-3Bit size & ratio predictor (no bitstream packing).
+
+    Matches ``compressed_size(compress(x))`` to the exact byte, including the
+    raw fallback rule when coded bytes >= raw bytes.
+    """
+    bits = np.ascontiguousarray(x, dtype=np.uint16).ravel()
+    raw_bytes = int(bits.nbytes)
+    n = int(bits.size)
+    if n == 0:
+        raise ValueError("predict_top7_ratio expects a non-empty array")
+    exp = ((bits >> 7) & 0xFF).astype(np.uint8)
+    counts = np.bincount(exp, minlength=256).astype(np.int64)
+    nz = counts[counts > 0].astype(np.float64) / float(n)
+    entropy_bits = float(-np.sum(nz * np.log2(nz))) if nz.size else 0.0
+    lut = np.sort(np.argsort(-counts, kind="stable")[:N_LUT]).astype(np.uint8)
+    n_in_lut = int(counts[lut].sum())
+    n_escape = n - n_in_lut
+    code_bytes = (n * 3 + 7) // 8
+    coded_bytes = code_bytes + n + n_escape + N_LUT
+    fallback_raw = coded_bytes >= raw_bytes
+    pred_bytes = raw_bytes if fallback_raw else coded_bytes
+    return {
+        "predicted_bytes": int(pred_bytes),
+        "raw_bytes": raw_bytes,
+        "predicted_ratio": float(pred_bytes) / float(raw_bytes),
+        "coded_bytes": int(coded_bytes),
+        "would_fallback_raw": bool(fallback_raw),
+        "exponent_entropy_bits": entropy_bits,
+        "escape_fraction": float(n_escape) / float(n),
+        "lut": [int(e) for e in lut],
+    }

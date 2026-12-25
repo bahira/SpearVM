@@ -687,3 +687,16 @@ def dot_i16_i8(a, b):
     return int(_dot_i16_i8(a.ctypes.data_as(ctypes.POINTER(ctypes.c_short)),
                           b.ctypes.data_as(ctypes.POINTER(ctypes.c_byte)),
                           ctypes.c_longlong(a.size)))
+
+
+from .histogram_softmax import ResidualQuantIndex  # noqa: E402,F401
+from .bf16_codec import predict_top7_ratio  # noqa: E402,F401
+from .closed_forms import (  # noqa: E402,F401
+    adjoint_query,
+    e8_roots,
+    eigvalsh_3x3_cardano,
+    procrustes_align,
+    project_e8,
+    strip_boilerplate_mean_pool,
+    wasserstein1_1d,
+)

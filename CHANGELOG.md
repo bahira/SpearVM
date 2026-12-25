@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **2026-12-25 — `experiments` salvage (`J-10`, `J-38`, `N-09`, `P8`, `I-09`/`N-06`)**: added `spur_math/histogram_softmax.py` (`ResidualQuantIndex`, exact `<=256`-term histogram softmax), `spur_math/closed_forms.py` (`e8_roots`, Conway-Sloane `project_e8`, `eigvalsh_3x3_cardano`, `wasserstein1_1d`, `procrustes_align`, `adjoint_query`, `strip_boilerplate_mean_pool`), `predict_top7_ratio` in `spur_math/bf16_codec.py`, and regression suite `tests/test_experiments_salvage.py`.
 - **2026-12-22 — `SimpleLoop` retrofit, split-resume & lossless 2-stage LFlash (`5c5c8ba`)**: added `spur_math/loop_spec.py` and `tests/test_loop_spec.py` (`LoopedMiniLM`, `RetrofittedLoopedMiniGPT`, `residual`/`token_gates`/`lora_rank`/`restart` modes with `max_abs_diff = 0.0` zero-init identity, exact `run_loops` split-resume, `LFlashModeChooser`, `segmented_block_attention`, and lossless `spec_lflash_{greedy,sample}` with `deep_loop_visits_saved = 186` on `bad_draft`). `pytest` `76/76 PASS` (55.54s), Shift-Left `errors=0 warnings=0`, CI `50974688088` `4/4 PASS`, Pages `50974686941` `PASS`.
 - **2026-12-22 — DFlash2 speculative tree decode (`1ecfd46`)**: extended `spur_math/spec_decode.py` with dynamic draft trees, vocab shortlist, greedy/sampled tree verification, and rollback-safe KV branch commit.
 - **Cas d'usage concrets** (`examples/usecases/`, `docs/USECASES.md`) sur données réelles sklearn, sans téléchargement :
