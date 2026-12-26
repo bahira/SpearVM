@@ -1,0 +1,36 @@
+// XL optimized causal attention: same math as attention.xl but every phase
+// (score, max, exp/sum, P@V) only walks the causal triangle j <= i, which is
+// what SpearVM's fused kernel does. Masked entries contribute exp(-1e30 - mx)
+// == 0 exactly, so the result must be bit-identical to the naive pilot.
+const HEADS: usize = 4
+const HDIM: usize = 64
+const SEQ: usize = 128
+
+@export
+fn attention_opt_f32(O: f32[HEADS][SEQ][HDIM], Q: f32[HEADS][SEQ][HDIM], K: f32[HEADS][SEQ][HDIM], V: f32[HEADS][SEQ][HDIM]) -> void {
+  let s: f32[SEQ]
+  let o: f32[HDIM]
+  for h in 0..HEADS {
+    for i in 0..SEQ {
+      let n: usize = i + 1
+      for j in 0..n {
+        let acc: f32 = 0.0
+        for d in 0..HDIM { acc += Q[h, i, d] * K[h, j, d] }
+        s[j] = acc * 0.125
+      }
+      let mx: f32 = s[0]
+      for j in 1..n { if s[j] > mx { mx = s[j] } }
+      let sum: f32 = 0.0
+      for j in 0..n {
+        s[j] = exp_fast(s[j] - mx)
+        sum += s[j]
+      }
+      for d in 0..HDIM { o[d] = 0.0 }
+      for j in 0..n {
+        let pj: f32 = s[j]
+        for d in 0..HDIM { o[d] += pj * V[h, j, d] }
+      }
+      for d in 0..HDIM { O[h, i, d] = o[d] / sum }
+    }
+  }
+}

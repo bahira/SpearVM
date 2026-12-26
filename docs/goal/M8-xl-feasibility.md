@@ -21,6 +21,29 @@ xeno-lang (github.com/bahira/xeno-lang) is at v1.4.2 locally on main (synced);
   - **bit-identical** to the C scalar kernel (`max diff 0.0`), 9.5e-07 vs the AVX2 path
   - timing: XL 38700 ns vs C scalar 38900 ns -> **0.99x** (no overhead), C AVX2 37900 ns (1.02x)
 
+### New: optimized XL attention (`src/xl/attention_opt.xl`)
+
+The naive pilot walks all SEQ keys per query (masked with -1e30); the optimized
+port walks only the causal triangle j <= i in every phase (score, max, exp/sum,
+P@V) - what the fused kernel does. Parity: max|XL opt - numpy64| 4.768e-07
+(max diff vs naive XL 6.258e-07, from exp_fast of the masked entries not being
+exactly 0).
+
+Timings over 4 runs of `python examples/bench_xl.py` (VM with runner noise,
++/-15%):
+
+| run | XL naive | XL opt | SpearVM fused | XL opt/SpearVM |
+|---|---|---|---|---|
+| 1 | 1.754 ms | 0.456 ms (18.4 GFLOP/s) | 0.757 ms | 0.60x |
+| 2 | 1.905 ms | 0.538 ms (15.6 GFLOP/s) | 0.572 ms | 0.94x |
+| 3 | 1.691 ms | 0.456 ms (18.4 GFLOP/s) | 0.500 ms | 0.91x |
+| 4 | - | - | - | 0.84x |
+
+Honest reading: the optimized XL attention is at parity with SpearVM's fused
+AVX2 kernel (median ~0.88x, one outlier at 0.60x) and 3.2-3.8x faster than naive
+XL. No stable win is claimed - the runner is a noisy VM.
+
+
 ## Verdict
 
 - **XL-able**: SpearVM's C kernels - elementwise streams, scalar math, loops over

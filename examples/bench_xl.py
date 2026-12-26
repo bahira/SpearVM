@@ -36,14 +36,14 @@ def reference(q, k, v):
     return (p @ v.astype(np.float64)).astype(np.float32)
 
 
-def compile_xl():
+def compile_xl(c_file="attention_xl.c", sym="xl_attention_f32"):
     ext = "dll" if platform.system() == "Windows" else "so"
     lib = os.path.join(tempfile.mkdtemp(), f"xl_attention.{ext}")
     subprocess.check_call(
         ["gcc", "-O3", "-mavx2", "-mfma", "-shared", "-I", _XL_DIR,
-         "-o", lib, os.path.join(_XL_DIR, "attention_xl.c"), "-lm"])
+         "-o", lib, os.path.join(_XL_DIR, c_file), "-lm"])
     dll = ctypes.CDLL(lib)
-    fn = dll.xl_attention_f32
+    fn = getattr(dll, sym)
     vp = ctypes.POINTER(ctypes.c_float)
     fn.argtypes = [vp] * 4
     fn.restype = None
@@ -79,7 +79,10 @@ def main():
     q, k, v = (rng.standard_normal((_HEADS, _SEQ, _DH)).astype(np.float32)
                for _ in range(3))
     xl = compile_xl()
+    xl_opt = compile_xl("attention_opt_xl.c", "xl_attention_opt_f32")
     got = xl(q, k, v)
+    got_opt = xl_opt(q, k, v)
+    print(f"opt vs naive XL: max diff {float(np.abs(got_opt - got).max()):.3e}")
     ref = reference(q, k, v)
     # XL is (H,S,D); our kernel is (B,T,H,dh)
     qt, kt, vt = (x.transpose(1, 0, 2)[None] for x in (q, k, v))
@@ -87,9 +90,12 @@ def main():
     ours = ours[0].transpose(1, 0, 2)        # (T,H,dh) -> XL's (H,T,dh)
     e_ref = float(np.abs(got - ref).max())
     e_sp = float(np.abs(got - ours).max())
+    e_opt = float(np.abs(got_opt - ref).max())
     print(f"parity {_HEADS}x{_SEQ}x{_DH}: max|XL - numpy64| {e_ref:.3e}  "
-          f"max|XL - spur_attn_f32| {e_sp:.3e}")
-    assert e_ref < 1e-5 and e_sp < 1e-5, "XL attention diverges"
+          f"max|XL - spur_attn_f32| {e_sp:.3e}  max|XL opt - numpy64| {e_opt:.3e}")
+    assert e_ref < 1e-5 and e_sp < 1e-5 and e_opt < 1e-5, "XL attention diverges"
+    t_opt, t_naive = interleaved_median(lambda: xl_opt(q, k, v),
+                                       lambda: xl(q, k, v))
     t_xl, t_sp = interleaved_median(lambda: xl(q, k, v),
                                     lambda: attn_kernel(qt, kt, vt, scale=_SCALE))
     # the same SpearVM call twice in a row: the first pays the OpenMP thread
@@ -104,9 +110,9 @@ def main():
         hot.append(time.perf_counter_ns() - t)
     t_cold, t_hot = float(np.median(cold)), float(np.median(hot))
     flops = 2 * _HEADS * _SEQ * _SEQ * _DH
-    print(f"timing: XL {t_xl / 1e6:.3f} ms ({flops / t_xl:.1f} GFLOP/s)  "
-          f"SpearVM {t_sp / 1e6:.3f} ms ({flops / t_sp:.1f} GFLOP/s)  "
-          f"(XL/SpearVM {t_xl / t_sp:.2f}x)")
+    print(f"timing XL naive {t_xl / 1e6:.3f} ms  XL opt {t_opt / 1e6:.3f} ms "
+          f"({flops / t_opt:.1f} GFLOP/s)  SpearVM {t_sp / 1e6:.3f} ms ({flops / t_sp:.1f} GFLOP/s)")
+    print(f"(XL opt/naive {t_opt / t_naive:.2f}x)  (XL opt/SpearVM {t_opt / t_sp:.2f}x)  (XL naive/SpearVM {t_xl / t_sp:.2f}x)")
     print(f"SpearVM cold (after XL) {t_cold / 1e6:.3f} ms ({flops / t_cold:.1f} "
           f"GFLOP/s)  hot (back to back) {t_hot / 1e6:.3f} ms "
           f"({flops / t_hot:.1f} GFLOP/s)")
