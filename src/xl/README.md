@@ -10,3 +10,7 @@
 `tests/test_xl_pilot.py` compiles the generated C with gcc, checks parity
 against a float64 numpy reference and SpearVM's own fused attention
 (`spur_attn_f32`), verifies causality, and prints the timing of both.
+
+- `silu.xl` / `silu_xl.c`: XL port of the vendored usecase kernel
+  `spear_fast_silu_f32`; `examples/bench_xl_silu.py` checks bit parity against
+  the C scalar path and times both (result: bit-identical, 0.99x).

@@ -21,3 +21,4 @@ politique KV, BF16/4-bit, learned index) avec une preuve mesurée pour chaque in
 - Chaque livrable de subagent est relu (revue socratique : quoi vérifié, quoi falsifiable, quoi non checké)
   avant acceptation.
 - Pas de push sans accord explicite ; issues et comments autorisés.
+| M8 | XL feasibility (xeno-lang) + bench | parite exacte sur au moins un noyau porte | quick win | done - silu bit-identique, 0.99x ; attention XL 2.27x plus lent |

@@ -1,0 +1,10 @@
+// XL port of the scalar spear_fast_silu_f32 (vendored superspear usecase kernel):
+// out[i] = x * (0.5 + 0.5 * (x / sqrt(4 + x*x)))
+const N: usize = 65536
+
+@export
+fn fast_silu_f32(out: f32[N], x: f32[N]) -> void {
+  for i in 0..N {
+    out[i] = x[i] * (0.5 + (0.5 * (x[i] / sqrt(4.0 + (x[i] * x[i])))))
+  }
+}
