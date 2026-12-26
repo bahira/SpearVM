@@ -28,9 +28,9 @@ def main():
     hof = json.loads((a.superspear / "spear-hall-of-fame.json").read_text(encoding="utf-8"))
     md = (HERE / "CHAMPIONS.md").read_text(encoding="utf-8")
     hofdoc = HERE / "docs" / "HALL_OF_FAME.md"
-    named = set(re.findall(r"`([a-z][a-z0-9_]+)`", md + (hofdoc.read_text(encoding="utf-8") if hofdoc.exists() else "")))
+    named = set(re.findall(r"`([A-Za-z][A-Za-z0-9_]+)`", md + (hofdoc.read_text(encoding="utf-8") if hofdoc.exists() else "")))
     header = (HERE / "include" / "spear_champions.h")
-    have_c = set(re.findall(r"spear_([a-z0-9_]+)\(double ", header.read_text())) if header.exists() else set()
+    have_c = set(re.findall(r"spear_([A-Za-z0-9_]+)\(", header.read_text())) if header.exists() else set()
     have_c.discard("_relu")
     fresh = a.superspear / "include" / "spear_champions.h"
     stale = fresh.exists() and header.exists() and fresh.read_text() != header.read_text()
