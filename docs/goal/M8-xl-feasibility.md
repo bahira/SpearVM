@@ -64,10 +64,33 @@ SpearVM's kernel, not a language win.
 
 ## So is XL "better" anywhere?
 
-No - XL is the same C underneath (silu: bit-identical). What the three
-experiments show is where SpearVM's hand-written kernels are (attention: parity)
+No - XL is the same C underneath (silu: bit-identical). What the experiments
+show is where SpearVM's hand-written kernels are (attention: parity)
 or are not (gemm: XL 1.4x faster at 128^3) better optimized than plain
 auto-vectorized C. XL's value is portability and expressiveness, not speed.
+
+## Full suite (`python examples/bench_xl_suite.py`)
+
+The whole `kernels.xl` compiled once by xlc; every kernel with a SpearVM
+counterpart compared (2 passes, stable ratios):
+
+| kernel | Linf XL | Linf SpearVM | XL/SpearVM time | reading |
+|---|---|---|---|---|
+| gelu | 4.735e-04 | 2.058e-05 | ~2.05x | SpearVM faster AND 23x more accurate |
+| tanh | 5.960e-08 | 8.462e-03 | ~1.58x | XL (libm tanh) far more accurate, SpearVM faster |
+| softmax | 4.470e-08 | 2.235e-08 | ~2.2x | SpearVM faster, slightly more accurate |
+| layernorm | 9.537e-07 | 9.537e-07 | ~0.45x | same accuracy, XL 2.2x faster |
+| top-8 | 0 | 0 | ~0.24x | both exact, XL 4x faster |
+| gemm 128^3 | see above | | ~0.71x | XL 1.4x faster |
+| attention | 4.8e-07 | parity | ~0.88x | parity |
+
+No SpearVM counterpart (XL accuracy vs numpy): sigmoid 8.6e-08; relu, silu,
+axpy, dot, gemv, mse not timed.
+
+Conclusion: the XL-expressible code beats our current layernorm, top-k and
+matmul kernels; our gelu/softmax/tanh/attention kernels are faster than what
+xlc emits. That points at real optimization gaps in SpearVM's layernorm/topk
+paths worth investigating.
 
 
 
