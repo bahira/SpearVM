@@ -56,7 +56,7 @@ static int spur_use_avx512(int prefers_512){
 
 /* Below this size the OpenMP fork/join (tens to ~100 us) costs more than the
    work itself: measured in examples/bench_audit.py (flat ns/elt at small n). */
-#define SPUR_OMP_MIN 16384
+#define SPUR_OMP_MIN 262144
 
 #ifdef SPIR_HAS_TARGET_ATTR
 __attribute__((target("avx512f,avx512vl")))
