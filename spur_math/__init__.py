@@ -700,3 +700,10 @@ from .closed_forms import (  # noqa: E402,F401
     strip_boilerplate_mean_pool,
     wasserstein1_1d,
 )
+from .hkv_pager import (  # noqa: E402,F401
+    L4ColdPager,
+    TieredAttentionKV,
+    allocate_kv_groups,
+    layer_by_layer_prefill,
+    run_anti_saturation_benchmark,
+)
