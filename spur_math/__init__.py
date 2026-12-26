@@ -707,3 +707,9 @@ from .hkv_pager import (  # noqa: E402,F401
     layer_by_layer_prefill,
     run_anti_saturation_benchmark,
 )
+from .lastkv import (  # noqa: E402,F401
+    LastKVCache,
+    fused_blend_kv,
+    run_lastkv_hkv_synergy_benchmark,
+    shared_v_online_attention,
+)
