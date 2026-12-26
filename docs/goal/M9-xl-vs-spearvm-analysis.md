@@ -34,7 +34,7 @@ across every kernel measured.
 XL's top_k is a fixed 8-slot insertion over a const shape; SpearVM's
 spur_topk_f32 mallocs a heap per call and does binary-heap sift operations.
 For tiny k the heap's constant factor dominates the O(log k) asymptotics.
-Next step (not done): special-case k <= 16 with an insertion path.
+Done: spur_topk_f32 now special-cases k <= 16 with a sorted insertion (no malloc, same contract - descending, ties by smaller index, NaN skipped; 17 tests pass). Measured effect: none certifiable - the interleaved XL/SpearVM ratio stays 0.22-0.23, the Python wrapper dominates at k=8 on this noisy VM. Kept because it is algorithmically better (no heap, no malloc) and verified, not for a speed claim.
 
 ### 3. Kernel quality (explains the activation kernels)
 

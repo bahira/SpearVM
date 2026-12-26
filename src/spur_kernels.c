@@ -1616,6 +1616,25 @@ static void _topk_sift(float* hv,long long* hi,long long i,long long k){
 void spur_topk_f32(const float* x,long long n,long long k,float* vals,long long* idx){
     if(k<=0||n<=0) return;
     if(k>n) k=n;
+    if(k<=16){                    /* small k: sorted insertion beats heap+malloc */
+        float sv[16]; long long si[16];
+        long long m=0;
+        for(long long i=0;i<n;i++){
+            const float v=x[i];
+            if(v!=v) continue;
+            if(m==k&&!(v>sv[k-1]||(v==sv[k-1]&&i<si[k-1]))) continue;
+            long long j=m<k?m:k-1;
+            if(m<k) m++;
+            while(j>0&&(sv[j-1]<v||(sv[j-1]==v&&si[j-1]>i))){
+                sv[j]=sv[j-1]; si[j]=si[j-1]; j--;
+            }
+            sv[j]=v; si[j]=i;
+        }
+        while(m<k){ sv[m]=-INFINITY; si[m]=-1; m++; }
+        memcpy(vals,sv,sizeof(float)*k);
+        memcpy(idx,si,sizeof(long long)*k);
+        return;
+    }
     float* hv=malloc(sizeof(float)*k);
     long long* hi=malloc(sizeof(long long)*k);
     if(!hv||!hi){ free(hv); free(hi); return; }
