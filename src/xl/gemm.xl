@@ -1,0 +1,16 @@
+// XL pilot module: gemm_f32 copied verbatim from xeno-lang/bench/kernels.xl
+// (MIT License, (c) 2026 Romain Abdel-Aal), with its compile-time constant.
+// Compiled by xeno-lang/xlc.py to gemm_xl.c.
+const COLS: usize = 128
+
+@export
+fn gemm_f32(C: f32[COLS][COLS], A: f32[COLS][COLS], B: f32[COLS][COLS]) -> void {
+  for i in 0..COLS {
+    let acc: f32[COLS]
+    for k in 0..COLS {
+      let aik: f32 = A[i, k]
+      for j in 0..COLS { acc[j] += aik * B[k, j] }
+    }
+    for j in 0..COLS { C[i, j] = acc[j] }
+  }
+}

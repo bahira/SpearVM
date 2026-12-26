@@ -43,6 +43,33 @@ Honest reading: the optimized XL attention is at parity with SpearVM's fused
 AVX2 kernel (median ~0.88x, one outlier at 0.60x) and 3.2-3.8x faster than naive
 XL. No stable win is claimed - the runner is a noisy VM.
 
+### New: XL gemm vs SpearVM matmul_nt (`src/xl/gemm.xl`)
+
+`gemm_f32` copied verbatim from xeno-lang's kernels.xl (COLS=128); xlc emits a
+k-loop with an accumulator row, auto-vectorized AVX-512/AVX2 with runtime
+dispatch. SpearVM side: `matmul_nt(A, B.T)` (the transpose is precomputed once,
+outside the timing). `python examples/bench_xl_gemm.py`, 4 runs:
+
+| run | XL | SpearVM | XL/SpearVM |
+|---|---|---|---|
+| 1 | 137.4 us (30.5 GFLOP/s) | 201.1 us (20.9 GFLOP/s) | 0.68x |
+| 2 | 115.7 us (36.3 GFLOP/s) | 180.1 us (23.3 GFLOP/s) | 0.64x |
+| 3 | 131.5 us (31.9 GFLOP/s) | 173.9 us (24.1 GFLOP/s) | 0.76x |
+| 4 | 127.8 us (32.8 GFLOP/s) | 170.6 us (24.6 GFLOP/s) | 0.75x |
+
+Parity: max|XL - f64| 1.717e-05 vs max|SpearVM - f64| 5.722e-06 (different
+summation orders; both fine in f32). Here the XL-expressible code is stably
+~1.4x faster than our current 128^3 matmul_nt - a real gap to investigate in
+SpearVM's kernel, not a language win.
+
+## So is XL "better" anywhere?
+
+No - XL is the same C underneath (silu: bit-identical). What the three
+experiments show is where SpearVM's hand-written kernels are (attention: parity)
+or are not (gemm: XL 1.4x faster at 128^3) better optimized than plain
+auto-vectorized C. XL's value is portability and expressiveness, not speed.
+
+
 
 ## Verdict
 
