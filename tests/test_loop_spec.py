@@ -401,3 +401,95 @@ def test_spec_lflash_sample_tvd_and_determinism():
     tvd = 0.5 * float(np.abs(emp_p - target_p).sum())
     assert tvd < 0.03, f"TVD too large: {tvd:.5f} (emp={emp_p}, target={target_p})"
     assert np.all(counts[target_p == 0.0] == 0)
+
+
+def test_im096_last_loop_split_resume_with_active_kv():
+    idx_prefill = np.array([[1, 2, 3]], dtype=np.int64)
+    idx_next = np.array([[4, 5, 6]], dtype=np.int64)
+
+    # LoopedMiniLM with active last_loop KV (both empty and non-empty prefix).
+    m = _make_looped(kv_policy="last_loop", pos="rope", dtype=np.float64, max_loops=3, seed=11)
+    for prefill in (False, True):
+        kv_full = m.init_kv(num_loops=3)
+        kv_split = m.init_kv(num_loops=3)
+        if prefill:
+            m.predict_logits(idx_prefill, num_loops=3, kv=kv_full)
+            m.predict_logits(idx_prefill, num_loops=3, kv=kv_split)
+        s0_f = m.prelude(idx_next, kv=kv_full)
+        s0_s = m.prelude(idx_next, kv=kv_split)
+        out_full = m.run_loops(s0_f, 0, 3, kv=kv_full)
+        mid = m.run_loops(s0_s, 0, 1, kv=kv_split)
+        # Intermediate split must not mutate kv["loop"] prematurely.
+        expected_pos = idx_prefill.shape[1] if prefill else 0
+        assert kv_split["loop"][0]["pos"] == expected_pos
+        out_split = m.run_loops(mid, 1, 3, kv=kv_split)
+        assert float(np.max(np.abs(out_split - out_full))) == 0.0
+        assert kv_split["loop"][0]["pos"] == kv_full["loop"][0]["pos"]
+        assert np.array_equal(kv_split["loop"][0]["k"], kv_full["loop"][0]["k"])
+
+    # RetrofittedLoopedMiniGPT (both residual and restart) with active last_loop KV.
+    dense = _make_dense(attn="ssss", pos="rope", dtype=np.float64, seed=13)
+    for topo in ("residual", "restart"):
+        lm = retrofit_dense_to_looped(
+            dense, max_loops=3, gate_init=0.3,
+            topology=topo, message_rank=4, kv_policy="last_loop",
+        )
+        kv_full = lm.init_kv(num_loops=3)
+        kv_split = lm.init_kv(num_loops=3)
+        lm.predict_logits(idx_prefill, num_loops=3, kv=kv_full)
+        lm.predict_logits(idx_prefill, num_loops=3, kv=kv_split)
+        s0_f = lm.prelude(idx_next, kv=kv_full)
+        s0_s = lm.prelude(idx_next, kv=kv_split)
+        out_full = lm.run_loops(s0_f, 0, 3, kv=kv_full)
+        out_split = lm.run_loops(lm.run_loops(s0_s, 0, 1, kv=kv_split), 1, 3, kv=kv_split)
+        assert float(np.max(np.abs(out_split - out_full))) == 0.0
+        assert np.array_equal(kv_split["loop"][0]["k"], kv_full["loop"][0]["k"])
+
+
+def test_im096_sliding_window_and_validation_guards():
+    from spur_math.loop_spec import _residual_sample
+
+    dense_w = MiniGPT(
+        vocab=11, ctx=32, d=8, heads=2, hidden=16, seed=15,
+        dtype=np.float64, attn="ss", pos="rope", window=8,
+    )
+    dense_w.chars = list("abcdefghijk")
+    lm_w = retrofit_dense_to_looped(dense_w, max_loops=3, gate_init=0.2, kv_policy="per_loop")
+    seed_ids = [1, 2, 3, 4]
+    ref = greedy_looped(lm_w, seed_ids, 24, num_loops=3)
+    got, stats = spec_lflash_greedy(lm_w, seed_ids, 24, num_loops=3, shallow_loops=1, block_size=4)
+    assert got == ref
+    assert stats["passes"] > 0
+
+    toks_s, stats_s = spec_lflash_sample(
+        lm_w, seed_ids, 24, num_loops=3, shallow_loops=1, block_size=4, temp=0.9, seed=5
+    )
+    assert len(toks_s) == 24
+    assert stats_s["passes"] > 0
+
+    # draft_fn / draft_probs validation failures.
+    m = _make_looped(kv_policy="per_loop", dtype=np.float64, max_loops=3, seed=19)
+    good_q = np.full(m.vocab, 1.0 / m.vocab, dtype=np.float64)
+    with pytest.raises(ValueError, match="out of range"):
+        spec_lflash_greedy(m, [0, 1], 4, num_loops=3, draft_fn=lambda _h, k: [-1] * k)
+    with pytest.raises(ValueError, match="out of range"):
+        spec_lflash_sample(m, [0, 1], 4, num_loops=3, draft_fn=lambda _h, k: ([m.vocab] * k, [good_q] * k))
+    with pytest.raises(ValueError, match="draft_probs"):
+        spec_lflash_sample(m, [0, 1], 4, num_loops=3, draft_fn=lambda _h, k: ([0] * k, [good_q]))
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        spec_lflash_sample(
+            m, [0, 1], 4, num_loops=3,
+            draft_fn=lambda _h, k: ([0] * k, [np.zeros(m.vocab)] * k),
+        )
+    with pytest.raises(ValueError, match="empty"):
+        spec_lflash_sample(m, [0, 1], 4, num_loops=3, draft_fn=lambda _h, k: ([], []))
+
+    # Clean ValueError on zero-sum / all -inf logits instead of NumPy prob-sum error.
+    with pytest.raises(ValueError, match="zero-sum"):
+        _residual_sample(np.zeros(m.vocab), np.zeros(m.vocab), np.random.default_rng(0))
+
+    m_inf = _make_looped(kv_policy="per_loop", dtype=np.float64, max_loops=3, seed=21)
+    m_inf.bout[:] = -np.inf
+    with pytest.raises(ValueError, match="zero-sum"):
+        spec_lflash_sample(m_inf, [0, 1], 2, num_loops=3, shallow_loops=1, block_size=2)
+

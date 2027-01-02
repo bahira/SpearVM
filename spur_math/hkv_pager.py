@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -23,6 +24,30 @@ from .kv8 import dequantize, quantize
 
 _POSIX_FADV_DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
 _MAGIC = b"SHK1"
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_IO_LOCK_FALLBACK = threading.Lock()
+
+
+def _make_crc32c_table() -> Tuple[int, ...]:
+    poly = 0x82F63B78
+    tab = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ poly if (c & 1) else (c >> 1)
+        tab.append(c & 0xFFFFFFFF)
+    return tuple(tab)
+
+
+_CRC32C_TABLE = _make_crc32c_table()
+
+
+def _crc32c(data: bytes) -> int:
+    c = 0xFFFFFFFF
+    tab = _CRC32C_TABLE
+    for b in data:
+        c = tab[(c ^ b) & 0xFF] ^ (c >> 8)
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
 
 
 def _f32_up(x: float) -> np.float32:
@@ -41,28 +66,54 @@ def _fadvise_dontneed(fd: int, off: int, length: int) -> None:
             pass
 
 
-def _pread_all(fd: int, length: int, offset: int) -> bytes:
+def _pread_all(
+    fd: int, length: int, offset: int, lock: Optional[threading.Lock] = None
+) -> bytes:
     parts: List[bytes] = []
     rem = length
     pos = offset
-    while rem > 0:
-        chunk = os.pread(fd, rem, pos)
-        if not chunk:
-            raise ValueError(f"Truncated pread at {pos}")
-        parts.append(chunk)
-        rem -= len(chunk)
-        pos += len(chunk)
+    if hasattr(os, "pread"):
+        while rem > 0:
+            chunk = os.pread(fd, rem, pos)
+            if not chunk:
+                raise ValueError(f"Truncated pread at {pos}")
+            parts.append(chunk)
+            rem -= len(chunk)
+            pos += len(chunk)
+    else:
+        lk = _IO_LOCK_FALLBACK if lock is None else lock
+        with lk:
+            os.lseek(fd, pos, os.SEEK_SET)
+            while rem > 0:
+                chunk = os.read(fd, rem)
+                if not chunk:
+                    raise ValueError(f"Truncated read at {pos}")
+                parts.append(chunk)
+                rem -= len(chunk)
+                pos += len(chunk)
     return b"".join(parts) if len(parts) > 1 else parts[0]
 
 
-def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+def _pwrite_all(
+    fd: int, data: bytes, offset: int, lock: Optional[threading.Lock] = None
+) -> None:
     mv = memoryview(data)
     done = 0
-    while done < len(data):
-        w = os.pwrite(fd, mv[done:], offset + done)
-        if w <= 0:
-            raise OSError(f"Short pwrite at {offset + done}")
-        done += w
+    if hasattr(os, "pwrite"):
+        while done < len(data):
+            w = os.pwrite(fd, mv[done:], offset + done)
+            if w <= 0:
+                raise OSError(f"Short pwrite at {offset + done}")
+            done += w
+    else:
+        lk = _IO_LOCK_FALLBACK if lock is None else lock
+        with lk:
+            os.lseek(fd, offset, os.SEEK_SET)
+            while done < len(data):
+                w = os.write(fd, mv[done:])
+                if w <= 0:
+                    raise OSError(f"Short write at {offset + done}")
+                done += w
 
 
 def allocate_kv_groups(
@@ -144,13 +195,21 @@ class L4ColdPager:
     ) -> None:
         self.d_h = int(d_h)
         self.block_size = int(block_size)
+        if self.d_h <= 0 or self.block_size <= 0:
+            raise ValueError(f"d_h and block_size must be positive, got d_h={d_h}, block_size={block_size}")
         self.unlink_on_close = bool(unlink_on_close)
         self.disk_prefix = Path(disk_prefix)
         self.disk_prefix.parent.mkdir(parents=True, exist_ok=True)
         self.blk_path = Path(f"{self.disk_prefix}.blk")
-        self._fd = os.open(str(self.blk_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        self._io_lock = threading.Lock()
+        self._fd = os.open(
+            str(self.blk_path),
+            os.O_CREAT | os.O_RDWR | os.O_TRUNC | _O_BINARY,
+            0o600,
+        )
 
-        self._blk_bytes = 4 + 4 + 2 * self.block_size * self.d_h + 2 * self.block_size * 4 + self.block_size * 4
+        # Header (magic + block_size) + kc + vc + ks + vs + pos + trailing CRC32C
+        self._blk_bytes = 4 + 4 + 2 * self.block_size * self.d_h + 2 * self.block_size * 4 + self.block_size * 4 + 4
         self._n_blocks = 0
         self.n_tok = 0
         self._bmin: List[np.ndarray] = []
@@ -160,6 +219,8 @@ class L4ColdPager:
         self._tail_k: List[np.ndarray] = []
         self._tail_v: List[np.ndarray] = []
         self._tail_p: List[int] = []
+        self._is_contiguous_pos: bool = True
+        self._pos_to_g: Dict[int, int] = {}
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -180,29 +241,64 @@ class L4ColdPager:
     def __exit__(self, *_exc: Any) -> None:
         self.close()
 
+    def _materialize_pos_map(self) -> None:
+        if not self._is_contiguous_pos:
+            return
+        self._pos_to_g.clear()
+        B, D = self.block_size, self.d_h
+        pos_off = 8 + 2 * B * D + 2 * B * 4
+        for bid in range(self._n_blocks):
+            raw = _pread_all(self._fd, self._blk_bytes, bid * self._blk_bytes, lock=self._io_lock)
+            magic, blk_sz = struct.unpack_from("<4sI", raw, 0)
+            if magic != _MAGIC or blk_sz != B:
+                raise ValueError("Corrupt SHK1 pager block header")
+            expected_crc = struct.unpack_from("<I", raw, self._blk_bytes - 4)[0]
+            if _crc32c(raw[:-4]) != expected_crc:
+                raise ValueError("Corrupt SHK1 pager block CRC32C")
+            pb = np.frombuffer(raw[pos_off : pos_off + B * 4], dtype=np.int32)
+            g0 = bid * B
+            for slot in range(B):
+                self._pos_to_g[int(pb[slot])] = g0 + slot
+        base = self._n_blocks * B
+        for i, pv in enumerate(self._tail_p):
+            self._pos_to_g[int(pv)] = base + i
+        self._is_contiguous_pos = False
+
     def _flush_block(self, k_blk: np.ndarray, v_blk: np.ndarray, p_blk: np.ndarray) -> None:
+        if not (np.all(np.isfinite(k_blk)) and np.all(np.isfinite(v_blk))):
+            raise ValueError("Non-finite KV block passed to L4ColdPager")
         kc, ks = quantize(k_blk.astype(np.float32), axis=-1)
         vc, vs = quantize(v_blk.astype(np.float32), axis=-1)
         k_hat = dequantize(kc, ks).astype(np.float64)
         xmin = k_hat.min(axis=0)
         xmax = k_hat.max(axis=0)
         amax = float(max(np.abs(xmin).max(), np.abs(xmax).max()))
+        if not math.isfinite(amax):
+            raise ValueError("Non-finite quantized key range in L4ColdPager")
         if amax == 0.0:
             bscale = 0.0
             bmin = np.zeros(self.d_h, dtype=np.int8)
             bmax = np.zeros(self.d_h, dtype=np.int8)
         else:
             bscale = float(_f32_up(amax / 127.0))
+            if not math.isfinite(bscale) or bscale <= 0.0:
+                raise ValueError("Non-finite or non-positive block scale in L4ColdPager")
             ql = np.clip(np.floor(xmin / bscale), -127.0, 127.0)
             qh = np.clip(np.ceil(xmax / bscale), -127.0, 127.0)
-            while np.any(ql * bscale > xmin) and np.any(ql > -127.0):
-                ql[(ql * bscale > xmin) & (ql > -127.0)] -= 1.0
-            while np.any(qh * bscale < xmax) and np.any(qh < 127.0):
-                qh[(qh * bscale < xmax) & (qh < 127.0)] += 1.0
+            while True:
+                m_lo = (ql * bscale > xmin) & (ql > -127.0)
+                if not np.any(m_lo):
+                    break
+                ql[m_lo] -= 1.0
+            while True:
+                m_hi = (qh * bscale < xmax) & (qh < 127.0)
+                if not np.any(m_hi):
+                    break
+                qh[m_hi] += 1.0
             bmin = ql.astype(np.int8)
             bmax = qh.astype(np.int8)
 
-        blob = (
+        body = (
             struct.pack("<4sI", _MAGIC, self.block_size)
             + kc.tobytes()
             + vc.tobytes()
@@ -210,8 +306,9 @@ class L4ColdPager:
             + vs.astype(np.float32).tobytes()
             + p_blk.astype(np.int32).tobytes()
         )
+        blob = body + struct.pack("<I", _crc32c(body))
         off = self._n_blocks * self._blk_bytes
-        _pwrite_all(self._fd, blob, off)
+        _pwrite_all(self._fd, blob, off, lock=self._io_lock)
         _fadvise_dontneed(self._fd, off, len(blob))
         self._bmin.append(bmin)
         self._bmax.append(bmax)
@@ -233,14 +330,27 @@ class L4ColdPager:
                 i += 1
                 end = s_bids[i]
             run_len = end - start + 1
-            raw = _pread_all(self._fd, run_len * self._blk_bytes, start * self._blk_bytes)
+            raw = _pread_all(
+                self._fd, run_len * self._blk_bytes, start * self._blk_bytes, lock=self._io_lock
+            )
             _fadvise_dontneed(self._fd, start * self._blk_bytes, run_len * self._blk_bytes)
             stats.pread_calls += 1
             stats.bytes_read += len(raw)
             for r in range(run_len):
                 rec = raw[r * self._blk_bytes : (r + 1) * self._blk_bytes]
-                if rec[:4] != _MAGIC:
+                if len(rec) != self._blk_bytes:
+                    raise ValueError("Truncated SHK1 pager block record")
+                magic, blk_sz = struct.unpack_from("<4sI", rec, 0)
+                if magic != _MAGIC:
                     raise ValueError("Corrupt SHK1 pager block magic")
+                if blk_sz != B:
+                    raise ValueError(f"SHK1 block_size mismatch: got {blk_sz}, expected {B}")
+                expected_crc = struct.unpack_from("<I", rec, self._blk_bytes - 4)[0]
+                actual_crc = _crc32c(rec[:-4])
+                if actual_crc != expected_crc:
+                    raise ValueError(
+                        f"Corrupt SHK1 pager block CRC32C: got {actual_crc:#010x}, expected {expected_crc:#010x}"
+                    )
                 off = 8
                 kc = np.frombuffer(rec[off : off + B * D], dtype=np.int8).reshape(B, D); off += B * D
                 vc = np.frombuffer(rec[off : off + B * D], dtype=np.int8).reshape(B, D); off += B * D
@@ -258,10 +368,22 @@ class L4ColdPager:
         if k_arr.ndim == 1:
             k_arr = k_arr[None, :]
             v_arr = v_arr[None, :]
+        if k_arr.ndim != 2 or v_arr.shape != k_arr.shape or k_arr.shape[1] != self.d_h:
+            raise ValueError(f"Expected k/v shape (N, {self.d_h}), got {k_arr.shape} / {v_arr.shape}")
+        if p_arr.size != k_arr.shape[0]:
+            raise ValueError(f"Expected {k_arr.shape[0]} positions, got {p_arr.size}")
+        if not (np.all(np.isfinite(k_arr)) and np.all(np.isfinite(v_arr))):
+            raise ValueError("Non-finite values passed to L4ColdPager.append")
         for i in range(k_arr.shape[0]):
+            g_cur = self.n_tok
+            p_cur = int(p_arr[i])
+            if self._is_contiguous_pos and p_cur != g_cur:
+                self._materialize_pos_map()
+            if not self._is_contiguous_pos:
+                self._pos_to_g[p_cur] = g_cur
             self._tail_k.append(k_arr[i])
             self._tail_v.append(v_arr[i])
-            self._tail_p.append(int(p_arr[i]))
+            self._tail_p.append(p_cur)
             self.n_tok += 1
             if len(self._tail_k) == self.block_size:
                 self._flush_block(
@@ -280,13 +402,15 @@ class L4ColdPager:
         *,
         expand_lo: int = 0,
         expand_hi: int = 0,
-        exact_fp32_bound: bool = False,
+        exact_fp32_bound: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, PagerStats]:
         stats = PagerStats(blocks_total=self._n_blocks)
         if self.n_tok == 0 or k <= 0:
             empty = np.empty((0, self.d_h), dtype=np.float32)
             return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.float32), empty, empty, stats
         qf = np.asarray(q, dtype=np.float64).ravel()
+        if qf.shape != (self.d_h,) or not np.all(np.isfinite(qf)):
+            raise ValueError(f"Query q must be finite with shape ({self.d_h},)")
         k_eff = min(int(k), self.n_tok)
 
         best_sc: List[float] = []
@@ -303,9 +427,12 @@ class L4ColdPager:
                     best_sc.append(sv); best_g.append(gv); best_p.append(int(ps[j]))
                     best_k[gv] = kb[j]; best_v[gv] = vb[j]
                 else:
-                    mi = int(np.argmin(best_sc))
+                    mi = min(range(len(best_sc)), key=lambda idx: (best_sc[idx], -best_g[idx]))
                     if sv > best_sc[mi] or (sv == best_sc[mi] and gv < best_g[mi]):
+                        old_gv = best_g[mi]
                         best_sc[mi] = sv; best_g[mi] = gv; best_p[mi] = int(ps[j])
+                        best_k.pop(old_gv, None)
+                        best_v.pop(old_gv, None)
                         best_k[gv] = kb[j]; best_v[gv] = vb[j]
 
         if self._tail_k:
@@ -373,7 +500,23 @@ class L4ColdPager:
 
         lo = min(0, int(expand_lo))
         hi = max(0, int(expand_hi))
-        exp = sorted({max(0, min(self.n_tok - 1, best_g[i] + off)) for i in ord_top for off in range(lo, hi + 1)})
+        exp_pairs: Dict[int, int] = {}
+        if self._is_contiguous_pos:
+            for i in ord_top:
+                bp = best_p[i]
+                for off in range(lo, hi + 1):
+                    tp = bp + off
+                    if 0 <= tp < self.n_tok:
+                        exp_pairs[tp] = tp
+        else:
+            for i in ord_top:
+                bp = best_p[i]
+                for off in range(lo, hi + 1):
+                    tp = bp + off
+                    gv = self._pos_to_g.get(tp)
+                    if gv is not None:
+                        exp_pairs[tp] = gv
+        exp = [exp_pairs[tp] for tp in sorted(exp_pairs)]
         need = [g // self.block_size for g in exp if (g // self.block_size) < self._n_blocks and (g // self.block_size) not in blk_cache]
         if need:
             blk_cache.update(self._read_blocks(need, stats))
@@ -434,6 +577,10 @@ class TieredAttentionKV:
         va = np.asarray(v, dtype=np.float32)
         if ka.ndim == 1:
             ka = ka[None, :]; va = va[None, :]
+        if ka.ndim != 2 or va.shape != ka.shape or ka.shape[1] != self.d_h:
+            raise ValueError(f"Expected k/v shape (N, {self.d_h}), got {ka.shape} / {va.shape}")
+        if not (np.all(np.isfinite(ka)) and np.all(np.isfinite(va))):
+            raise ValueError("Non-finite values passed to TieredAttentionKV.append")
         for i in range(ka.shape[0]):
             p = self.total_ingested
             self.total_ingested += 1
@@ -484,9 +631,12 @@ class TieredAttentionKV:
         q: np.ndarray,
         *,
         l4_top_k: int = 8,
-        expand_lo: int = -1,
-        expand_hi: int = 4,
+        expand_lo: int = 0,
+        expand_hi: int = 0,
     ) -> Tuple[np.ndarray, Optional[PagerStats]]:
+        qf = np.asarray(q, dtype=np.float64).ravel()
+        if qf.shape != (self.d_h,) or not np.all(np.isfinite(qf)):
+            raise ValueError(f"Query q must be finite with shape ({self.d_h},)")
         kl = [x[1] for x in self.l0] + [x[1] for x in self.l1] + [x[1] for x in self.l2]
         vl = [x[2] for x in self.l0] + [x[2] for x in self.l1] + [x[2] for x in self.l2]
         st: Optional[PagerStats] = None
@@ -496,9 +646,10 @@ class TieredAttentionKV:
             )
             for j in range(lk.shape[0]):
                 kl.append(lk[j]); vl.append(lv[j])
+        if not kl:
+            raise ValueError("Cannot attend over empty TieredAttentionKV")
         K = np.stack(kl, axis=0).astype(np.float64)
         V = np.stack(vl, axis=0).astype(np.float64)
-        qf = np.asarray(q, dtype=np.float64).ravel()
         logits = (K @ qf) / math.sqrt(float(self.d_h))
         logits -= logits.max()
         probs = np.exp(logits)

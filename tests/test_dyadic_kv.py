@@ -384,3 +384,100 @@ def test_lossless_speculative_verification_greedy_and_sample() -> None:
         counts[tok] += 1
     emp = counts / counts.sum()
     assert np.max(np.abs(emp - p_true)) < 0.03
+
+
+def test_im048_qx_zero_never_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    import spur_math.dyadic_kv as dk
+
+    # Force drafted token 0 to have qx == 0.0 and px == 0.0 across 1000 rounds.
+    orig_default_rng = dk.np.random.default_rng
+
+    class _ForcedRNG:
+        def __init__(self, inner):
+            self._inner = inner
+            self._calls = 0
+
+        def random(self):
+            return self._inner.random()
+
+        def choice(self, a, p=None):
+            self._calls += 1
+            if self._calls % 2 == 1:
+                return 0
+            return self._inner.choice(a, p=p)
+
+    monkeypatch.setattr(dk.np.random, "default_rng", lambda seed=None: _ForcedRNG(orig_default_rng(seed)))
+    draft_lg = np.array([-np.inf, 0.0, 0.0, 0.0], dtype=np.float64)
+    target_lg = np.array([-np.inf, 1.0, 0.5, 0.0], dtype=np.float64)
+    res = spec_verify_dyadic_sample(
+        [1],
+        1000,
+        draft_step_fn=lambda _c, _p: draft_lg,
+        target_verify_fn=lambda _c, d: np.tile(target_lg, (len(d) + 1, 1)),
+        K=1,
+        temp=1.0,
+        seed=42,
+    )
+    assert res.drafted == 1000
+    assert res.accepted == 0
+    assert 0 not in res.tokens
+
+
+def test_im048_hybrid_bounded_ram_and_exact_residual() -> None:
+    rng = np.random.default_rng(2027)
+    d, S, B, W_B, k_blocks, T = 16, 8, 16, 4, 2, 4096
+    with HKVDyadicHybrid(d, S=S, B=B, W_B=W_B, k_blocks=k_blocks, compact_pos=False) as hyb:
+        keys = rng.normal(0.0, 1.0, (T, d))
+        vals = rng.normal(0.0, 1.0, (T, d))
+        for j in range(T):
+            hyb.push(keys[j], vals[j])
+        assert len(hyb.dyadic.k0_exact) <= S + W_B * B
+        assert len(hyb.dyadic.v_exact) <= S + W_B * B
+        assert len(hyb.dyadic.k0_q3) <= S + W_B * B
+        assert len(hyb.dyadic.v_q3) <= S + W_B * B
+        assert len(hyb.dyadic.k0_exact) == 64
+        assert hyb.pager.n_tok == 4032
+
+        res = hyb.query(rng.normal(0.0, 1.0, d))
+        assert res.mass_total == T
+        assert res.bound_violations == 0
+
+        # Historical query requiring evicted cold vectors fails explicitly.
+        with pytest.raises(ValueError, match="evicted"):
+            hyb.query(rng.normal(0.0, 1.0, d), t=200)
+
+    # Check exact single-token residual after retrieving 15/16 tokens from one block.
+    with HKVDyadicHybrid(16, S=0, B=16, W_B=1, k_blocks=1, l4_top_k=15, compact_pos=False) as hyb_small:
+        for j in range(32):
+            hyb_small.push(rng.normal(0.0, 1.0, 16), rng.normal(0.0, 1.0, 16))
+        r_small = hyb_small.query(rng.normal(0.0, 1.0, 16))
+        assert r_small.mass_total == 32
+        assert r_small.bound_violations == 0
+        assert sum(rb.m for rb in r_small.residual_buckets) == 1
+        assert np.all(np.isfinite(r_small.output))
+
+
+def test_im048_subtract_quantized_mu_no_mixing() -> None:
+    rng = np.random.default_rng(314)
+    d, S, B, W_B, k = 16, 0, 4, 1, 2
+    cfg = DyadicKVConfig(
+        d=d, S=S, B=B, W_B=W_B, k=k,
+        use_quant=True, subtract_quantized_mu=True, g_b=GATE_OFF,
+    )
+    mem = DyadicKVMemory(cfg)
+    for _ in range(4 * B):  # 3 cold blocks [0,4), [4,8), [8,12) and 1 hot [12,16)
+        mem.push(rng.normal(0.0, 1.0, d), rng.normal(0.0, 1.0, d))
+    res = mem.query(rng.normal(0.0, 1.0, d), g_b=GATE_OFF)
+    cold_set = set(res.partition.cold_blocks)
+    remaining = sorted(cold_set - set(res.selected_blocks))
+    assert len(remaining) == 1
+    b_start, b_end = remaining[0]
+    kq = np.stack([mem.k0_q3[j] for j in range(b_start, b_end)], axis=0)
+    vq = np.stack([mem.v_q3[j] for j in range(b_start, b_end)], axis=0)
+    assert len(res.residual_buckets) == 1
+    rb = res.residual_buckets[0]
+    assert rb.m == B
+    assert np.allclose(rb.k_bar, kq.mean(axis=0), atol=1e-12, rtol=1e-12)
+    assert np.allclose(rb.v_bar, vq.mean(axis=0), atol=1e-12, rtol=1e-12)
+    assert np.allclose(rb.raw_var, np.var(kq, axis=0), atol=1e-12, rtol=1e-12)
+

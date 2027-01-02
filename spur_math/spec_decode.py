@@ -12,11 +12,28 @@ import heapq
 
 import numpy as np
 
-from . import gelu_erf, layernorm, matmul_nt, matmul_nt_gelu_train, softmax
+from . import gelu_erf, layernorm, matmul_nt, matmul_nt_gelu_train
 
 
 def _argmax(logits):
     return int(np.argmax(logits))
+
+
+def _check_model_pair(target, draft):
+    if target.vocab != draft.vocab:
+        raise ValueError(f"target/draft vocab mismatch: {target.vocab} != {draft.vocab}")
+    if getattr(target, "chars", None) != getattr(draft, "chars", None):
+        raise ValueError("target/draft chars mismatch")
+
+
+def _sample_from_probs(probs, rng, label="target logits"):
+    p = np.asarray(probs, dtype=np.float64).ravel()
+    if p.size == 0 or not np.all(np.isfinite(p)) or np.any(p < 0.0):
+        raise ValueError(f"cannot sample from invalid {label} distribution")
+    total = float(p.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        raise ValueError(f"cannot sample from zero-sum {label} distribution")
+    return int(rng.choice(p.size, p=p / total))
 
 
 def greedy(model, seed_text, n_tokens):
@@ -57,21 +74,35 @@ def greedy_cached(model, seed_text, n_tokens):
 def spec_greedy(target, draft, seed_text, n_tokens, K=4):
     """Greedy speculative decoding. Returns (tokens, stats).
 
+    Uses per-layer ``list[dict]`` KV caches matching ``greedy_cached`` and
+    ``spec_tree_greedy`` (multi-layer, ``window``, ``kv_int8``, and ``K <= 0`` safe).
     stats: drafted / accepted counts (acceptance rate = accepted / drafted).
     """
+    _check_model_pair(target, draft)
     idx = {ch: i for i, ch in enumerate(target.chars)}
     hist = [idx.get(ch, 0) for ch in seed_text[-target.ctx:]] or [0]
-    t_kv = {"pos": 0, "k": None, "v": None}
-    d_kv = {"pos": 0, "k": None, "v": None}
+    t_kv = _init_kv(target)
+    d_kv = _init_kv(draft)
     logits_t = target._forward(np.asarray([hist]), kv=t_kv)[0][-1]
     logits_d = draft._forward(np.asarray([hist]), kv=d_kv)[0][-1]
     out, drafted, accepted = [], 0, 0
     while len(out) < n_tokens:
         room = target.ctx - (len(hist) + len(out))
-        if room <= 1:
+        if room <= 0:
             break
-        round_start = t_kv["pos"]               # == len(hist) + len(out)
-        k = min(K, room - 1)
+        remaining = n_tokens - len(out)
+        if room == 1 or remaining == 1 or K <= 0:
+            tok = _argmax(logits_t)
+            out.append(tok)
+            if len(out) < n_tokens and (len(hist) + len(out)) < target.ctx:
+                nxt = np.asarray([[tok]])
+                logits_t = target._forward(nxt, kv=t_kv)[0][-1]
+                logits_d = draft._forward(nxt, kv=d_kv)[0][-1]
+            continue
+        round_start = t_kv[0]["pos"]            # == len(hist) + len(out)
+        t_kv_snap = _clone_kv(t_kv)
+        d_kv_snap = _clone_kv(d_kv)
+        k = min(int(K), room - 1, remaining - 1)
         drafts = []
         for _ in range(k):                       # the draft proposes k tokens
             tok = _argmax(logits_d)
@@ -87,15 +118,23 @@ def spec_greedy(target, draft, seed_text, n_tokens, K=4):
         accepted += m
         # invariant: both caches hold exactly hist + out, so pos = round_start
         # + m; one forward of the target's own token restores it to + m + 1
-        for kv in (t_kv, d_kv):
-            drop = kv["pos"] - (round_start + m)
-            if drop:
-                kv["k"] = kv["k"][:, :kv["pos"] - drop]
-                kv["v"] = kv["v"][:, :kv["pos"] - drop]
-                kv["pos"] -= drop
-        nxt = np.asarray([[pred[m]]])
-        logits_t = target._forward(nxt, kv=t_kv)[0][-1]
-        logits_d = draft._forward(nxt, kv=d_kv)[0][-1]
+        if len(out) < n_tokens and (len(hist) + len(out)) < target.ctx:
+            target_pos = round_start + m
+            for model, kv, snap in ((target, t_kv, t_kv_snap), (draft, d_kv, d_kv_snap)):
+                if any(e.get("start", 0) != 0 for e in kv) or model.window is not None or model.kv_int8 or model.kv_rank is not None:
+                    kv[:] = snap
+                    if m > 0:
+                        model._forward(np.asarray([drafts[:m]]), kv=kv)
+                else:
+                    for e in kv:
+                        drop = e["pos"] - target_pos
+                        if drop:
+                            e["k"] = e["k"][:, :e["pos"] - drop]
+                            e["v"] = e["v"][:, :e["pos"] - drop]
+                            e["pos"] -= drop
+            nxt = np.asarray([[pred[m]]])
+            logits_t = target._forward(nxt, kv=t_kv)[0][-1]
+            logits_d = draft._forward(nxt, kv=d_kv)[0][-1]
     return out[:n_tokens], {"drafted": drafted, "accepted": accepted}
 
 
@@ -109,8 +148,8 @@ def _logits_to_probs(logits, temp=1.0, top_k=0):
     Masked (-inf) entries receive exact probability 0.0. If no entries are
     finite, returns an all-zero vector.
     """
-    if temp <= 0.0:
-        raise ValueError("temp must be > 0")
+    if not np.isfinite(temp) or temp <= 0.0:
+        raise ValueError("temp must be finite and > 0")
     z = np.asarray(logits, dtype=np.float64).ravel() / float(temp)
     if top_k is not None and top_k > 0 and top_k < z.size:
         order = np.argsort(-z, kind="stable")
@@ -125,7 +164,7 @@ def _logits_to_probs(logits, temp=1.0, top_k=0):
     ex = np.zeros(z.shape, dtype=np.float64)
     ex[finite] = np.exp(z[finite] - m)
     total = ex.sum()
-    if total <= 0.0:
+    if not np.isfinite(total) or total <= 0.0:
         return np.zeros(z.shape, dtype=np.float64)
     return ex / total
 
@@ -137,10 +176,20 @@ def drafter_vocab_shortlist(logits, hot_ids):
     restricts the drafter's candidate set without mutating `logits`.
     """
     arr = np.asarray(logits)
+    if arr.ndim == 0:
+        raise ValueError("logits must have at least 1 dimension")
     dt = arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float64
     out = np.full(arr.shape, -np.inf, dtype=dt)
-    ids = np.asarray(hot_ids, dtype=np.int64).ravel()
-    if ids.size > 0:
+    raw_ids = np.asarray(hot_ids).ravel()
+    if raw_ids.size > 0:
+        if raw_ids.dtype == np.bool_ or not np.issubdtype(raw_ids.dtype, np.integer):
+            raise ValueError("hot_ids must contain integer token indices")
+        ids = raw_ids.astype(np.int64, copy=False)
+        vocab = arr.shape[-1]
+        if np.any((ids < 0) | (ids >= vocab)):
+            raise ValueError(
+                f"hot_ids out of range [0, {vocab}): min={int(ids.min())}, max={int(ids.max())}"
+            )
         out[..., ids] = arr[..., ids]
     return out
 
@@ -338,8 +387,13 @@ def _tree_forward(model, tree, kv):
         for hh in range(model.h):
             hk = hh // group
             s = matmul_nt(q[0, :, hh], k_all[0, :, hk]) * model.scale
-            s[masked] = -1e30
-            pb = softmax(s)
+            s64 = s.astype(np.float64, copy=True)
+            s64[masked] = -np.inf
+            row_max = np.max(s64, axis=-1, keepdims=True)
+            finite_rows = np.isfinite(row_max)
+            ex = np.where(masked, 0.0, np.exp(s64 - np.where(finite_rows, row_max, 0.0)))
+            denom = np.sum(ex, axis=-1, keepdims=True)
+            pb = np.where(denom > 0.0, ex / np.where(denom > 0.0, denom, 1.0), 0.0).astype(dt)
             concat[0, :, hh] = matmul_nt(
                 pb, np.ascontiguousarray(v_all[0, :, hk].T)
             )
@@ -447,6 +501,9 @@ def _verify_tree_sample(tree, all_logits, rng, temp=1.0, top_k=0):
     u = 0
     while True:
         p = _logits_to_probs(all_logits[u], temp=temp, top_k=top_k)
+        p_sum = float(p.sum())
+        if not np.isfinite(p_sum) or p_sum <= 0.0:
+            raise ValueError("cannot sample from zero-sum or non-finite target logits")
         p_rem = p.copy()
         accepted_child = None
         for c in children[u]:
@@ -464,12 +521,12 @@ def _verify_tree_sample(tree, all_logits, rng, temp=1.0, top_k=0):
             accepted_nodes.append(accepted_child)
             u = accepted_child
         else:
-            rem_sum = p_rem.sum()
-            if rem_sum > 0.0:
+            rem_sum = float(p_rem.sum())
+            if np.isfinite(rem_sum) and rem_sum > 0.0:
                 p_res = p_rem / rem_sum
             else:
-                p_res = p
-            bonus_tok = int(rng.choice(p_res.size, p=p_res))
+                p_res = p / p_sum
+            bonus_tok = _sample_from_probs(p_res, rng, label="residual target logits")
             return accepted_nodes, bonus_tok
 
 
@@ -480,6 +537,7 @@ def spec_tree_greedy(target, draft, seed_text, n_tokens, K=8, top_b=2,
     Returns ``(tokens, stats)`` where ``stats`` contains ``drafted``,
     ``accepted``, ``passes``, and ``mean_accepted_per_pass``.
     """
+    _check_model_pair(target, draft)
     idx = {ch: i for i, ch in enumerate(target.chars)}
     hist = [idx.get(ch, 0) for ch in seed_text[-target.ctx:]] or [0]
     t_kv = _init_kv(target)
@@ -573,8 +631,9 @@ def spec_tree_sample(target, draft, seed_text, n_tokens, K=8, top_b=2,
     Target verification always runs on the full vocabulary with temperature
     ``temp`` (> 0) and optional ``top_k``. Returns ``(tokens, stats)``.
     """
-    if temp <= 0.0:
-        raise ValueError("temp must be > 0")
+    _check_model_pair(target, draft)
+    if not np.isfinite(temp) or temp <= 0.0:
+        raise ValueError("temp must be finite and > 0")
     rng = np.random.default_rng(seed)
     idx = {ch: i for i, ch in enumerate(target.chars)}
     hist = [idx.get(ch, 0) for ch in seed_text[-target.ctx:]] or [0]
@@ -595,7 +654,7 @@ def spec_tree_sample(target, draft, seed_text, n_tokens, K=8, top_b=2,
         remaining = n_tokens - len(out)
         if room == 1 or remaining == 1 or K <= 0 or top_b <= 0:
             p = _logits_to_probs(logits_t, temp=temp, top_k=top_k)
-            tok = int(rng.choice(p.size, p=p))
+            tok = _sample_from_probs(p, rng, label="target logits")
             out.append(tok)
             passes += 1
             if len(out) < n_tokens and (len(hist) + len(out)) < target.ctx:

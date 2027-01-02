@@ -497,6 +497,7 @@ class LoopedMiniLM:
             loop_kv = [_new_kv_entry() for _ in range(self.n_loop)]
         return {
             "policy": self.kv_policy,
+            "num_loops": R,
             "prelude": prelude_kv,
             "loop": loop_kv,
             "coda": coda_kv,
@@ -509,12 +510,15 @@ class LoopedMiniLM:
             loop_kv = [[_clone_kv_entry(e) for e in grp] for grp in kv["loop"]]
         else:
             loop_kv = [_clone_kv_entry(e) for e in kv["loop"]]
-        return {
+        out = {
             "policy": kv["policy"],
             "prelude": [_clone_kv_entry(e) for e in kv["prelude"]],
             "loop": loop_kv,
             "coda": [_clone_kv_entry(e) for e in kv["coda"]],
         }
+        if "num_loops" in kv:
+            out["num_loops"] = kv["num_loops"]
+        return out
 
     def kv_pos(self, kv):
         if kv is None:
@@ -588,22 +592,27 @@ class LoopedMiniLM:
             )
         return x
 
-    def run_loops(self, state, start, stop, kv=None, t_past=None, commit_kv=True):
+    def run_loops(self, state, start, stop, kv=None, t_past=None, commit_kv=True, num_loops=None):
         if start < 0 or stop < start:
             raise ValueError(f"invalid loop range [{start}, {stop})")
         x = state
-        # For last_loop KV policy, only commit at the last iteration of this range
-        # so intermediate loops read the unmodified committed prefix.
+        # For last_loop KV policy, only commit at the final loop R == target_loops
+        # so split-resume run_loops(run_loops(s0, 0, k, kv), k, R, kv) never
+        # mutates kv["loop"] prematurely and matches run_loops(s0, 0, R, kv).
         fixed_t_past = t_past
-        if kv is not None and kv["policy"] == "last_loop" and fixed_t_past is None:
-            fixed_t_past = kv["loop"][0]["pos"]
+        is_last_loop = kv is not None and kv["policy"] == "last_loop"
+        target_loops = None
+        if is_last_loop:
+            if fixed_t_past is None:
+                fixed_t_past = kv["loop"][0]["pos"]
+            target_loops = kv.get("num_loops", self.max_loops) if num_loops is None else int(num_loops)
         for r in range(start, stop):
             write_this = commit_kv
-            if kv is not None and kv["policy"] == "last_loop":
-                write_this = commit_kv and (r == stop - 1)
+            if is_last_loop:
+                write_this = commit_kv and (r == stop - 1) and (stop == target_loops)
             x = self.loop_step(
                 x, r, kv=kv,
-                t_past=fixed_t_past if (kv is not None and kv["policy"] == "last_loop") else t_past,
+                t_past=fixed_t_past if is_last_loop else t_past,
                 commit_kv=write_this,
             )
         return x
@@ -629,7 +638,7 @@ class LoopedMiniLM:
             raise ValueError(f"num_loops must be in [1, {self.max_loops}], got {R}")
         idx = np.asarray(idx, dtype=np.int64)
         s0 = self.prelude(idx, kv=kv)
-        sR = self.run_loops(s0, 0, R, kv=kv)
+        sR = self.run_loops(s0, 0, R, kv=kv, num_loops=R)
         return self.coda(sR, kv=kv)
 
 
@@ -787,6 +796,7 @@ class RetrofittedLoopedMiniGPT:
             loop_kv = [_new_kv_entry() for _ in range(self.n_loop)]
         return {
             "policy": self.kv_policy,
+            "num_loops": R,
             "prelude": prelude_kv,
             "loop": loop_kv,
             "coda": coda_kv,
@@ -799,12 +809,15 @@ class RetrofittedLoopedMiniGPT:
             loop_kv = [[_clone_kv_entry(e) for e in grp] for grp in kv["loop"]]
         else:
             loop_kv = [_clone_kv_entry(e) for e in kv["loop"]]
-        return {
+        out = {
             "policy": kv["policy"],
             "prelude": [_clone_kv_entry(e) for e in kv["prelude"]],
             "loop": loop_kv,
             "coda": [_clone_kv_entry(e) for e in kv["coda"]],
         }
+        if "num_loops" in kv:
+            out["num_loops"] = kv["num_loops"]
+        return out
 
     def kv_pos(self, kv):
         if kv is None:
@@ -958,20 +971,24 @@ class RetrofittedLoopedMiniGPT:
         h_out = _zero_safe_gated_add(h_in, eff_g, h_cand - h_in)
         return LoopState(h_out, state.prelude) if is_wrapped else h_out
 
-    def run_loops(self, state, start, stop, kv=None, t_past=None, commit_kv=True):
+    def run_loops(self, state, start, stop, kv=None, t_past=None, commit_kv=True, num_loops=None):
         if start < 0 or stop < start:
             raise ValueError(f"invalid loop range [{start}, {stop})")
         cur = state
         fixed_t_past = t_past
-        if kv is not None and kv["policy"] == "last_loop" and fixed_t_past is None:
-            fixed_t_past = kv["loop"][0]["pos"]
+        is_last_loop = kv is not None and kv["policy"] == "last_loop"
+        target_loops = None
+        if is_last_loop:
+            if fixed_t_past is None:
+                fixed_t_past = kv["loop"][0]["pos"]
+            target_loops = kv.get("num_loops", self.max_loops) if num_loops is None else int(num_loops)
         for r in range(start, stop):
             write_this = commit_kv
-            if kv is not None and kv["policy"] == "last_loop":
-                write_this = commit_kv and (r == stop - 1)
+            if is_last_loop:
+                write_this = commit_kv and (r == stop - 1) and (stop == target_loops)
             cur = self.loop_step(
                 cur, r, kv=kv,
-                t_past=fixed_t_past if (kv is not None and kv["policy"] == "last_loop") else t_past,
+                t_past=fixed_t_past if is_last_loop else t_past,
                 commit_kv=write_this,
             )
         return cur
@@ -998,7 +1015,7 @@ class RetrofittedLoopedMiniGPT:
             raise ValueError(f"num_loops must be in [1, {self.max_loops}], got {R}")
         idx = np.asarray(idx, dtype=np.int64)
         s0 = self.prelude(idx, kv=kv)
-        sR = self.run_loops(s0, 0, R, kv=kv)
+        sR = self.run_loops(s0, 0, R, kv=kv, num_loops=R)
         return self.coda(sR, kv=kv)
 
 
@@ -1067,12 +1084,62 @@ def greedy_looped(model, seed_ids, n_tokens, num_loops=4):
     return out
 
 
+def _can_use_kv_cache(model):
+    base = getattr(model, "base", None)
+    has_window = base is not None and getattr(base, "window", None) is not None
+    return model.kv_policy == "per_loop" and not has_window
+
+
+def _sample_from_probs(probs, rng, label="target logits"):
+    p = np.asarray(probs, dtype=np.float64).ravel()
+    if p.size == 0 or not np.all(np.isfinite(p)) or np.any(p < 0.0):
+        raise ValueError(f"cannot sample from invalid {label} distribution")
+    total = float(p.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        raise ValueError(f"cannot sample from zero-sum {label} distribution")
+    return int(rng.choice(p.size, p=p / total))
+
+
+def _validate_draft_tokens(raw_drafts, vocab, limit):
+    drafts = []
+    for t in list(raw_drafts)[:limit]:
+        if isinstance(t, (bool, np.bool_)) or not isinstance(t, (int, np.integer)):
+            raise ValueError(f"draft token must be an integer, got {t!r}")
+        ti = int(t)
+        if not (0 <= ti < vocab):
+            raise ValueError(f"draft token {ti} out of range [0, {vocab})")
+        drafts.append(ti)
+    return drafts
+
+
+def _validate_draft_probs(raw_probs, n_drafts, vocab, limit):
+    prob_items = list(raw_probs)[:limit]
+    if len(prob_items) != n_drafts:
+        raise ValueError(
+            f"draft_fn returned {n_drafts} drafts but {len(prob_items)} draft_probs"
+        )
+    out = []
+    for qp in prob_items:
+        arr = np.asarray(qp, dtype=np.float64).ravel()
+        if arr.shape != (vocab,):
+            raise ValueError(
+                f"draft_probs entry must have shape ({vocab},), got {arr.shape}"
+            )
+        if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+            raise ValueError("draft_probs entries must be finite and non-negative")
+        qsum = float(arr.sum())
+        if not np.isclose(qsum, 1.0, rtol=1e-5, atol=1e-5):
+            raise ValueError(f"draft_probs entry must sum to 1.0, got {qsum}")
+        out.append(arr)
+    return out
+
+
 def _self_draft_shallow(model, hist, k, shallow_loops, temp=None, top_k=0, rng=None):
     """Generate `k` draft tokens (and optional probs) using shallow early exit."""
     cur = list(hist)
     drafts = []
     probs_list = []
-    use_kv = model.kv_policy == "per_loop"
+    use_kv = _can_use_kv_cache(model)
     d_kv = model.init_kv(num_loops=shallow_loops) if use_kv else None
     if use_kv:
         lg = model.predict_logits(
@@ -1086,7 +1153,7 @@ def _self_draft_shallow(model, hist, k, shallow_loops, temp=None, top_k=0, rng=N
     for step in range(k):
         if temp is not None:
             p = _logits_to_probs(lg, temp=temp, top_k=top_k)
-            tok = int(rng.choice(p.size, p=p))
+            tok = _sample_from_probs(p, rng, label="draft logits")
             probs_list.append(p)
         else:
             tok = _argmax(lg)
@@ -1122,7 +1189,7 @@ def _run_stage1_stage2_per_loop(
     coda_kv_snap = [_clone_kv_entry(e) for e in kv["coda"]]
 
     s0 = model.prelude(blk, kv=kv)
-    s_sh = model.run_loops(s0, 0, shallow_loops, kv=kv)
+    s_sh = model.run_loops(s0, 0, shallow_loops, kv=kv, num_loops=num_loops)
 
     # Stage 1 early-exit logits for dead-suffix detection.
     sh_coda_kv = {
@@ -1145,7 +1212,7 @@ def _run_stage1_stage2_per_loop(
                 _truncate_kv_entry(e, round_start + cut)
 
     s_surv = _slice_loop_state(s_sh, cut)
-    s_deep = model.run_loops(s_surv, shallow_loops, num_loops, kv=kv)
+    s_deep = model.run_loops(s_surv, shallow_loops, num_loops, kv=kv, num_loops=num_loops)
     deep_logits = model.coda(s_deep, kv=kv)[0]  # (cut, vocab)
     return deep_logits, cut
 
@@ -1201,7 +1268,7 @@ def spec_lflash_greedy(
         raise ValueError("block_size must be >= 1")
 
     hist = _as_token_ids(model, seed_ids)
-    use_kv = model.kv_policy == "per_loop"
+    use_kv = _can_use_kv_cache(model)
     kv = model.init_kv(num_loops=num_loops) if use_kv else None
     if use_kv:
         logits_t = model.predict_logits(
@@ -1247,7 +1314,7 @@ def spec_lflash_greedy(
         k = min(int(block_size), room - 1, remaining - 1)
         t0 = time.perf_counter()
         if draft_fn is not None:
-            drafts = [int(t) for t in draft_fn(list(hist), k)][:k]
+            drafts = _validate_draft_tokens(draft_fn(list(hist), k), model.vocab, k)
             if not drafts:
                 drafts, _ = _self_draft_shallow(model, hist, k, shallow_loops)
         else:
@@ -1358,11 +1425,11 @@ def spec_lflash_greedy(
 def _residual_sample(p_target, q_draft, rng):
     diff = np.maximum(0.0, p_target - q_draft)
     total = float(diff.sum())
-    if total > 0.0:
+    if np.isfinite(total) and total > 0.0:
         p_res = diff / total
     else:
         p_res = p_target
-    return int(rng.choice(p_res.size, p=p_res))
+    return _sample_from_probs(p_res, rng, label="residual target logits")
 
 
 def spec_lflash_sample(
@@ -1385,8 +1452,8 @@ def spec_lflash_sample(
     target distribution regardless of draft quality or Stage 1 pruning.
     Returns ``(tokens, stats)``.
     """
-    if temp <= 0.0:
-        raise ValueError("temp must be > 0")
+    if not np.isfinite(temp) or temp <= 0.0:
+        raise ValueError("temp must be finite and > 0")
     if not (1 <= shallow_loops < num_loops <= model.max_loops):
         raise ValueError(
             f"require 1 <= shallow_loops ({shallow_loops}) < num_loops "
@@ -1397,7 +1464,7 @@ def spec_lflash_sample(
 
     rng = np.random.default_rng(seed)
     hist = _as_token_ids(model, seed_ids)
-    use_kv = model.kv_policy == "per_loop"
+    use_kv = _can_use_kv_cache(model)
     kv = model.init_kv(num_loops=num_loops) if use_kv else None
     if use_kv:
         logits_t = model.predict_logits(
@@ -1424,7 +1491,7 @@ def spec_lflash_sample(
         remaining = n_tokens - len(out)
         if room == 1 or remaining == 1:
             p = _logits_to_probs(logits_t, temp=temp, top_k=top_k)
-            tok = int(rng.choice(p.size, p=p))
+            tok = _sample_from_probs(p, rng, label="target logits")
             out.append(tok)
             hist.append(tok)
             passes += 1
@@ -1446,12 +1513,14 @@ def spec_lflash_sample(
         if draft_fn is not None:
             res = draft_fn(list(hist), k)
             if isinstance(res, tuple) and len(res) == 2:
-                drafts, draft_probs = [int(t) for t in res[0]][:k], list(res[1])[:k]
-                draft_probs = [
-                    np.asarray(qp, dtype=np.float64) for qp in draft_probs
-                ]
+                drafts = _validate_draft_tokens(res[0], model.vocab, k)
+                if not drafts:
+                    raise ValueError("draft_fn returned empty drafts")
+                draft_probs = _validate_draft_probs(res[1], len(drafts), model.vocab, k)
             else:
-                drafts = [int(t) for t in res][:k]
+                drafts = _validate_draft_tokens(res, model.vocab, k)
+                if not drafts:
+                    raise ValueError("draft_fn returned empty drafts")
                 draft_probs = []
                 for t in drafts:
                     oh = np.zeros(model.vocab, dtype=np.float64)
@@ -1543,7 +1612,7 @@ def spec_lflash_sample(
                 break
         if bonus is None:
             p_last = _logits_to_probs(deep_logits[cut - 1], temp=temp, top_k=top_k)
-            bonus = int(rng.choice(p_last.size, p=p_last))
+            bonus = _sample_from_probs(p_last, rng, label="target logits")
 
         emitted = drafts[:m] + [bonus]
         out.extend(emitted)

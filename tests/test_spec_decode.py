@@ -264,3 +264,111 @@ def test_spec_tree_sample_determinism_and_smoke():
     assert 0 <= s32["accepted"] <= s32["drafted"]
     assert s32["passes"] >= 1
 
+
+def test_im075_shortlist_parity_spec_greedy_and_masks():
+    import pytest
+    from spur_math.spec_decode import (
+        _init_kv,
+        _tree_forward,
+        _verify_tree_sample,
+        build_draft_tree,
+        drafter_vocab_shortlist,
+        spec_tree_greedy,
+        spec_tree_sample,
+    )
+
+    logits = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    for bad_ids in ([-1], [4], [1.5], [True]):
+        with pytest.raises(ValueError):
+            drafter_vocab_shortlist(logits, bad_ids)
+
+    # target/draft vocab and chars mismatch checks.
+    target, draft = _pair()
+    draft_bad_v = MiniGPT(vocab=8, ctx=24, d=4, heads=1, hidden=6, seed=2)
+    draft_bad_v.chars = list("abcdefgh")
+    draft_bad_c = MiniGPT(vocab=7, ctx=24, d=4, heads=1, hidden=6, seed=2)
+    draft_bad_c.chars = list("abcdefZ")
+    for fn in (spec_greedy, spec_tree_greedy, spec_tree_sample):
+        with pytest.raises(ValueError, match="vocab"):
+            fn(target, draft_bad_v, "abc", 4)
+        with pytest.raises(ValueError, match="chars"):
+            fn(target, draft_bad_c, "abc", 4)
+
+    # spec_greedy on multi-layer, K=0, K=-1, window, and kv_int8.
+    t_ml = MiniGPT(vocab=7, ctx=24, d=8, heads=2, hidden=12, seed=5, attn="ss", pos="rope")
+    d_ml = MiniGPT(vocab=7, ctx=24, d=4, heads=1, hidden=6, seed=6, attn="ss", pos="rope")
+    t_ml.chars = d_ml.chars = list("abcdefg")
+    ref_ml = greedy(t_ml, "abc", 18)
+    for K in (-1, 0, 3):
+        got_ml, _ = spec_greedy(t_ml, d_ml, "abc", 18, K=K)
+        assert got_ml == ref_ml
+
+    t_win = MiniGPT(vocab=7, ctx=24, d=8, heads=2, hidden=12, seed=7, attn="ss", pos="rope", window=6)
+    d_win = MiniGPT(vocab=7, ctx=24, d=4, heads=1, hidden=6, seed=8, attn="ss", pos="rope", window=6)
+    t_win.chars = d_win.chars = list("abcdefg")
+    assert spec_greedy(t_win, d_win, "abc", 18, K=3)[0] == greedy(t_win, "abc", 18)
+
+    # Strict prob == 0.0 on masked positions even when unmasked logits are -1e32.
+    for dt in (np.float32, np.float64):
+        m, _ = _pair(dt)
+        m.params["Wout"][:] = 0.0
+        m.params["bout"][:] = 0.0
+        kv = _init_kv(m)
+        m._forward(np.asarray([[0, 1]]), kv=kv)
+        # Build a 9-node tree (N=8 >= AVX2 lane width) with sibling isolation.
+        parents = np.array([-1, 0, 0, 1, 1, 2, 2, 3, 4], dtype=np.int64)
+        anc = np.zeros((9, 9), dtype=bool)
+        for i in range(9):
+            cur = i
+            while cur != -1:
+                anc[i, cur] = True
+                cur = int(parents[cur])
+        tree = {
+            "ids": np.array([-1, 1, 2, 3, 4, 5, 6, 0, 1], dtype=np.int64),
+            "parents": parents,
+            "draft_probs": np.ones(9, dtype=np.float64),
+            "path_probs": np.ones(9, dtype=np.float64),
+            "anc_mask": anc,
+        }
+        # Capture softmax weights by forcing unmasked scores to -1e32.
+        import spur_math.spec_decode as sd
+
+        orig_mm = sd.matmul_nt
+        captured_pb = []
+
+        def _spy_mm(a, b):
+            out = orig_mm(a, b)
+            # Score matrix is (N, T_all) = (8, 10)
+            if a.ndim == 2 and b.ndim == 2 and a.shape == (8, 4) and b.shape == (10, 4):
+                return np.full_like(out, -1e32)
+            if a.ndim == 2 and a.shape == (8, 10):
+                captured_pb.append(a.copy())
+            return out
+
+        sd.matmul_nt = _spy_mm
+        try:
+            lg, _, _ = _tree_forward(m, tree, kv)
+        finally:
+            sd.matmul_nt = orig_mm
+        assert np.all(np.isfinite(lg))
+        assert captured_pb, "Expected captured attention probabilities"
+        tree_future = ~anc[1:, 1:]
+        prefix_unmasked = np.zeros((8, 2), dtype=bool)
+        masked = np.concatenate([prefix_unmasked, tree_future], axis=1)
+        for pb in captured_pb:
+            assert np.all(pb[masked] == 0.0)
+            assert np.all(pb[~masked] > 0.0)
+
+    # Clean ValueError on all -inf target logits instead of NumPy's prob-sum error.
+    tree = build_draft_tree(np.array([1.0, 0.0, 0.0]), lambda _p: None, K=1, top_b=1)
+    all_neg_inf = np.full((len(tree["ids"]), 3), -np.inf, dtype=np.float64)
+    with pytest.raises(ValueError, match="zero-sum"):
+        _verify_tree_sample(tree, all_neg_inf, np.random.default_rng(0))
+
+    # spec_tree_sample with all -inf target logits (K=0 fallback path).
+    t_inf, d_inf = _pair()
+    t_inf.params["bout"][:] = -np.inf
+    with pytest.raises(ValueError, match="zero-sum"):
+        spec_tree_sample(t_inf, d_inf, "abc", 3, K=0, seed=0)
+
+

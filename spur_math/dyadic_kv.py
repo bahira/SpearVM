@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .hkv_pager import L4ColdPager, PagerStats
+from .kv8 import dequantize, quantize
 
 GATE_OFF = 0
 GATE_ALWAYS = 1
@@ -436,10 +437,10 @@ class DyadicKVMemory:
             raise ValueError(f"Expected {self.n_pairs} RoPE frequencies, got {self.theta.shape[0]}")
         self.pair_mask = make_pi_b_mask(self.theta, cfg.B)
 
-        self.k0_exact: List[np.ndarray] = []
-        self.v_exact: List[np.ndarray] = []
-        self.k0_q3: List[np.ndarray] = []
-        self.v_q3: List[np.ndarray] = []
+        self.k0_exact: Dict[int, np.ndarray] = {}
+        self.v_exact: Dict[int, np.ndarray] = {}
+        self.k0_q3: Dict[int, np.ndarray] = {}
+        self.v_q3: Dict[int, np.ndarray] = {}
 
         self.evicted_upto: int = cfg.S
         self.forest: List[DyadicBucket] = []
@@ -448,9 +449,42 @@ class DyadicKVMemory:
         self._block_stats: Dict[Tuple[int, int], _BlockStats] = {}
         self._last_t: int = -1
 
-    def _make_bucket_leaf(self, j: int) -> DyadicBucket:
-        k0 = self.k0_exact[j]
-        v = self.v_exact[j]
+    def _slice_vecs(self, store: Dict[int, np.ndarray], start: int, end: int) -> List[np.ndarray]:
+        out: List[np.ndarray] = []
+        for j in range(start, end):
+            if j not in store:
+                raise ValueError(f"Requested evicted cold token j={j}")
+            out.append(store[j])
+        return out
+
+    def evict_cold(self, start: int, end: int) -> None:
+        """Drop cold vectors [start, end) from RAM after paging to disk."""
+        for j in range(int(start), int(end)):
+            self.k0_exact.pop(j, None)
+            self.v_exact.pop(j, None)
+            self.k0_q3.pop(j, None)
+            self.v_q3.pop(j, None)
+
+    def _make_bucket_leaf(
+        self,
+        j: int,
+        *,
+        k0_override: Optional[np.ndarray] = None,
+        v_override: Optional[np.ndarray] = None,
+    ) -> DyadicBucket:
+        use_q = self.cfg.subtract_quantized_mu
+        if k0_override is not None and v_override is not None:
+            k0 = k0_override
+            v = v_override
+            r_pair_max = _pair_norms_up(k0)
+            if j in self.k0_exact:
+                r_pair_max = np.maximum(r_pair_max, _pair_norms_up(self.k0_exact[j]))
+        else:
+            k0 = self.k0_q3[j] if use_q else self.k0_exact[j]
+            v = self.v_q3[j] if use_q else self.v_exact[j]
+            r_pair_max = _pair_norms_up(k0)
+            if use_q and j in self.k0_exact:
+                r_pair_max = np.maximum(r_pair_max, _pair_norms_up(self.k0_exact[j]))
         return DyadicBucket(
             level=0,
             start=j,
@@ -460,11 +494,18 @@ class DyadicKVMemory:
             sum_v=v.copy(),
             sum_p=float(j),
             sum_k2=k0 * k0,
-            r_pair_max=_pair_norms_up(k0),
+            r_pair_max=r_pair_max,
         )
 
-    def _push_into_forest(self, forest: List[DyadicBucket], j: int) -> None:
-        forest.append(self._make_bucket_leaf(j))
+    def _push_into_forest(
+        self,
+        forest: List[DyadicBucket],
+        j: int,
+        *,
+        k0_override: Optional[np.ndarray] = None,
+        v_override: Optional[np.ndarray] = None,
+    ) -> None:
+        forest.append(self._make_bucket_leaf(j, k0_override=k0_override, v_override=v_override))
         while len(forest) >= 2 and forest[-1].level == forest[-2].level:
             right = forest.pop()
             left = forest.pop()
@@ -488,7 +529,7 @@ class DyadicKVMemory:
         return project_pi_b(raw_desc, self.pair_mask)
 
     def _compute_block_bound(self, b_start: int, b_end: int) -> BlockBound:
-        blk_k0 = np.stack(self.k0_exact[b_start:b_end], axis=0)  # (L, d)
+        blk_k0 = np.stack(self._slice_vecs(self.k0_exact, b_start, b_end), axis=0)  # (L, d)
         pairs = blk_k0.reshape(b_end - b_start, self.n_pairs, 2)
         k_min = np.nextafter(pairs.min(axis=0), -math.inf)
         k_max = np.nextafter(pairs.max(axis=0), math.inf)
@@ -504,11 +545,11 @@ class DyadicKVMemory:
 
     def _compute_block_stats(self, b_start: int, b_end: int) -> _BlockStats:
         if self.cfg.subtract_quantized_mu:
-            kb = np.stack(self.k0_q3[b_start:b_end], axis=0)
-            vb = np.stack(self.v_q3[b_start:b_end], axis=0)
+            kb = np.stack(self._slice_vecs(self.k0_q3, b_start, b_end), axis=0)
+            vb = np.stack(self._slice_vecs(self.v_q3, b_start, b_end), axis=0)
         else:
-            kb = np.stack(self.k0_exact[b_start:b_end], axis=0)
-            vb = np.stack(self.v_exact[b_start:b_end], axis=0)
+            kb = np.stack(self._slice_vecs(self.k0_exact, b_start, b_end), axis=0)
+            vb = np.stack(self._slice_vecs(self.v_exact, b_start, b_end), axis=0)
         n = b_end - b_start
         sum_p = float(n * (b_start + b_end - 1)) * 0.5
         return _BlockStats(
@@ -519,7 +560,13 @@ class DyadicKVMemory:
             sum_k2=(kb * kb).sum(axis=0),
         )
 
-    def push(self, k_t: Sequence[float] | np.ndarray, v_t: Sequence[float] | np.ndarray) -> int:
+    def push(
+        self,
+        k_t: Sequence[float] | np.ndarray,
+        v_t: Sequence[float] | np.ndarray,
+        *,
+        _defer_forest: bool = False,
+    ) -> int:
         """Append post-RoPE KV pair at next sequential position t = self._last_t + 1."""
         k_arr = _check_finite_1d(k_t, self.d, "k_t")
         v_arr = _check_finite_1d(v_t, self.d, "v_t")
@@ -528,26 +575,28 @@ class DyadicKVMemory:
 
         k0 = apply_rope(k_arr, -t, self.theta)
         v = v_arr.copy()
-        self.k0_exact.append(k0)
-        self.v_exact.append(v)
+        self.k0_exact[t] = k0
+        self.v_exact[t] = v
 
         if self.cfg.use_quant:
-            self.k0_q3.append(quantize_uniform(k0, self.cfg.quant_bits_kv))
-            self.v_q3.append(quantize_uniform(v, self.cfg.quant_bits_kv))
+            self.k0_q3[t] = quantize_uniform(k0, self.cfg.quant_bits_kv)
+            self.v_q3[t] = quantize_uniform(v, self.cfg.quant_bits_kv)
         else:
-            self.k0_q3.append(k0.copy())
-            self.v_q3.append(v.copy())
+            self.k0_q3[t] = k0.copy()
+            self.v_q3[t] = v.copy()
 
         part = compute_partition(t, self.cfg.S, self.cfg.B, self.cfg.W_B)
-        while self.evicted_upto < part.s_t:
-            self._push_into_forest(self.forest, self.evicted_upto)
-            self.evicted_upto += 1
+        if not _defer_forest:
+            while self.evicted_upto < part.s_t:
+                self._push_into_forest(self.forest, self.evicted_upto)
+                self.evicted_upto += 1
         for blk in part.cold_blocks:
             if blk not in self.block_descs:
                 b_start, b_end = blk
                 self.block_descs[blk] = self._compute_block_descriptor(b_start, b_end)
                 self.block_bounds[blk] = self._compute_block_bound(b_start, b_end)
-                self._block_stats[blk] = self._compute_block_stats(b_start, b_end)
+                if not _defer_forest:
+                    self._block_stats[blk] = self._compute_block_stats(b_start, b_end)
         return t
 
     def block_upper_bound(
@@ -567,7 +616,7 @@ class DyadicKVMemory:
         qf = _check_finite_1d(q_t, self.d, "q_t")
         if blk not in self.block_bounds:
             b_start, b_end = blk
-            if b_start < 0 or b_end > len(self.k0_exact) or b_start >= b_end:
+            if b_start < 0 or b_end > self._last_t + 1 or b_start >= b_end:
                 raise ValueError(f"Invalid block range {blk}")
             bb = self._compute_block_bound(b_start, b_end)
         else:
@@ -658,6 +707,12 @@ class DyadicKVMemory:
     def _forest_for_step(self, t: int, s_t: int) -> List[DyadicBucket]:
         if t == self._last_t:
             return self.forest
+        use_q = self.cfg.subtract_quantized_mu
+        k_src = self.k0_q3 if use_q else self.k0_exact
+        v_src = self.v_q3 if use_q else self.v_exact
+        for j in range(self.cfg.S, s_t):
+            if j not in k_src or j not in v_src:
+                raise ValueError(f"Historical query t={t} requires evicted cold token j={j}")
         forest: List[DyadicBucket] = []
         for j in range(self.cfg.S, s_t):
             self._push_into_forest(forest, j)
@@ -667,6 +722,8 @@ class DyadicKVMemory:
         self,
         forest: Sequence[DyadicBucket],
         excluded_intervals_sorted: Sequence[Tuple[int, int]],
+        *,
+        override_kv: Optional[Dict[int, Tuple[np.ndarray, np.ndarray]]] = None,
     ) -> List[Tuple[DyadicBucket, int, np.ndarray, np.ndarray, float, np.ndarray]]:
         """Exact inclusion-exclusion M_t (-) U_t over disjoint sorted intervals U_t."""
         out: List[Tuple[DyadicBucket, int, np.ndarray, np.ndarray, float, np.ndarray]] = []
@@ -701,8 +758,21 @@ class DyadicKVMemory:
                         sum_k2 -= st.sum_k2
                     else:
                         n_ov = ov_end - ov_start
-                        kb = np.stack(k_src[ov_start:ov_end], axis=0)
-                        vb = np.stack(v_src[ov_start:ov_end], axis=0)
+                        k_list: List[np.ndarray] = []
+                        v_list: List[np.ndarray] = []
+                        for j in range(ov_start, ov_end):
+                            if override_kv is not None and j in override_kv:
+                                kj, vj = override_kv[j]
+                            elif j in k_src and j in v_src:
+                                kj, vj = k_src[j], v_src[j]
+                            else:
+                                raise ValueError(
+                                    f"Residual subtraction missing vector for evicted token j={j}"
+                                )
+                            k_list.append(kj)
+                            v_list.append(vj)
+                        kb = np.stack(k_list, axis=0)
+                        vb = np.stack(v_list, axis=0)
                         m_res -= n_ov
                         sum_k -= kb.sum(axis=0)
                         sum_v -= vb.sum(axis=0)
@@ -996,8 +1066,8 @@ class HKVDyadicHybrid:
         return self.dyadic._last_t + 1
 
     def push(self, k_t: Sequence[float] | np.ndarray, v_t: Sequence[float] | np.ndarray) -> int:
-        """Append post-RoPE (k_t, v_t); flush newly evicted cold blocks to L4ColdPager."""
-        t = self.dyadic.push(k_t, v_t)
+        """Append post-RoPE (k_t, v_t); flush newly evicted cold blocks to L4ColdPager and free RAM."""
+        t = self.dyadic.push(k_t, v_t, _defer_forest=True)
         part = compute_partition(t, self.S, self.B, self.W_B)
         if self._paged_upto < part.s_t:
             start = self._paged_upto
@@ -1007,8 +1077,43 @@ class HKVDyadicHybrid:
                 [apply_rope(self.dyadic.k0_exact[j], j, self.dyadic.theta) for j in range(start, end)],
                 axis=0,
             ).astype(np.float32)
-            v_arr = np.stack(self.dyadic.v_exact[start:end], axis=0).astype(np.float32)
+            v_arr = np.stack(
+                [self.dyadic.v_exact[j] for j in range(start, end)],
+                axis=0,
+            ).astype(np.float32)
             self.pager.append(k_post, v_arr, positions)
+            kc, ks = quantize(k_post, axis=-1)
+            vc, vs = quantize(v_arr, axis=-1)
+            k_hat_post = dequantize(kc, ks).astype(np.float64)
+            v_hat = dequantize(vc, vs).astype(np.float64)
+            k0_hat_list = [
+                apply_rope(k_hat_post[idx], -(start + idx), self.dyadic.theta)
+                for idx in range(end - start)
+            ]
+            v_hat_list = [v_hat[idx] for idx in range(end - start)]
+            for idx in range(end - start):
+                self.dyadic._push_into_forest(
+                    self.dyadic.forest,
+                    start + idx,
+                    k0_override=k0_hat_list[idx],
+                    v_override=v_hat_list[idx],
+                )
+            self.dyadic.evicted_upto = end
+            for blk in part.cold_blocks:
+                b_start, b_end = blk
+                if blk not in self.dyadic._block_stats and b_start >= start and b_end <= end:
+                    kb = np.stack(k0_hat_list[b_start - start : b_end - start], axis=0)
+                    vb = np.stack(v_hat_list[b_start - start : b_end - start], axis=0)
+                    n = b_end - b_start
+                    sum_p = float(n * (b_start + b_end - 1)) * 0.5
+                    self.dyadic._block_stats[blk] = _BlockStats(
+                        m=n,
+                        sum_k=kb.sum(axis=0),
+                        sum_v=vb.sum(axis=0),
+                        sum_p=sum_p,
+                        sum_k2=(kb * kb).sum(axis=0),
+                    )
+            self.dyadic.evict_cold(start, end)
             self._paged_upto = end
         return t
 
@@ -1035,6 +1140,9 @@ class HKVDyadicHybrid:
         q0 = apply_rope(qf, -qp, self.dyadic.theta)
 
         part = compute_partition(t, self.S, self.B, self.W_B)
+        for j in part.hot_indices:
+            if j not in self.dyadic.k0_exact or j not in self.dyadic.v_exact:
+                raise ValueError(f"Historical query t={t} requires evicted cold token j={j}")
         use_compact = self.compact_pos if compact_pos is None else bool(compact_pos)
         if use_compact and qp != float(t):
             use_compact = False
@@ -1065,14 +1173,19 @@ class HKVDyadicHybrid:
         ret_intervals = _indices_to_intervals(ret_idx)
         pos_map = _build_compacted_pos_map_from_indices(t, self.S, part.s_t, ret_idx)
 
+        override_kv: Dict[int, Tuple[np.ndarray, np.ndarray]] = {
+            pos_j: (apply_rope(kj, -pos_j, self.dyadic.theta), vj)
+            for pos_j, kj, vj in zip(ret_idx, ret_k_post, ret_v)
+        }
+
         k_list: List[np.ndarray] = []
         v_list: List[np.ndarray] = []
         if use_compact:
             for j in part.hot_indices:
                 k_list.append(apply_rope(self.dyadic.k0_exact[j], pos_map[j], self.dyadic.theta))
                 v_list.append(self.dyadic.v_exact[j])
-            for pos_j, kj, vj in zip(ret_idx, ret_k_post, ret_v):
-                k0_hat = apply_rope(kj, -pos_j, self.dyadic.theta)
+            for pos_j in ret_idx:
+                k0_hat, vj = override_kv[pos_j]
                 k_list.append(apply_rope(k0_hat, pos_map[pos_j], self.dyadic.theta))
                 v_list.append(vj)
             # Align q by the compacted shift of its position
@@ -1095,7 +1208,9 @@ class HKVDyadicHybrid:
         bound_violations = 0
         if use_memory and part.s_t > self.S:
             forest = self.dyadic._forest_for_step(t, part.s_t)
-            raw_res = self.dyadic._compute_residual_forest(forest, ret_intervals)
+            raw_res = self.dyadic._compute_residual_forest(
+                forest, ret_intervals, override_kv=override_kv
+            )
             r_logits, r_vals, rbs, _min_v, max_delta_b, bound_violations = (
                 self.dyadic._eval_residual_buckets(
                     q0, qp, raw_res, g_b_override=(self.g_b if g_b is None else g_b)
@@ -1341,8 +1456,8 @@ def bench_hkv_dyadic_synergy(
 
 def _logits_to_probs(logits: np.ndarray, temp: float = 1.0, top_k: int = 0) -> np.ndarray:
     """Numerically stable float64 softmax with temperature and optional top_k."""
-    if temp <= 0.0:
-        raise ValueError("temp must be > 0")
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError("temp must be finite and > 0")
     z = np.asarray(logits, dtype=np.float64).ravel() / float(temp)
     if top_k is not None and top_k > 0 and top_k < z.size:
         order = np.argsort(-z, kind="stable")
@@ -1357,7 +1472,7 @@ def _logits_to_probs(logits: np.ndarray, temp: float = 1.0, top_k: int = 0) -> n
     ex = np.zeros(z.shape, dtype=np.float64)
     ex[finite] = np.exp(z[finite] - m)
     total = float(ex.sum())
-    if total <= 0.0:
+    if not math.isfinite(total) or total <= 0.0:
         return np.zeros(z.shape, dtype=np.float64)
     return ex / total
 
@@ -1435,8 +1550,8 @@ def spec_verify_dyadic_sample(
     Guarantees exact marginal target distribution at every position regardless
     of drafter approximation error.
     """
-    if temp <= 0.0:
-        raise ValueError("temp must be > 0")
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError("temp must be finite and > 0")
     if n_tokens < 0 or K < 0:
         raise ValueError("n_tokens and K must be >= 0")
     rng = np.random.default_rng(seed)
@@ -1470,7 +1585,7 @@ def spec_verify_dyadic_sample(
             x = drafts[i]
             px = float(p_i[x])
             qx = float(q_i[x])
-            acc_p = 1.0 if qx <= 0.0 else min(1.0, px / qx)
+            acc_p = 0.0 if qx <= 0.0 else min(1.0, px / qx)
             if rng.random() < acc_p:
                 m += 1
             else:
@@ -1686,7 +1801,8 @@ def run_hybrid_speculative_decode(
                     p_i = _logits_to_probs(all_tgt_lgs[i], temp=temp, top_k=top_k)
                     q_i = draft_probs[i]
                     x = drafts[i]
-                    acc_p = 1.0 if q_i[x] <= 0.0 else min(1.0, float(p_i[x]) / float(q_i[x]))
+                    qx = float(q_i[x])
+                    acc_p = 0.0 if qx <= 0.0 else min(1.0, float(p_i[x]) / qx)
                     if rng.random() < acc_p:
                         m += 1
                     else:
