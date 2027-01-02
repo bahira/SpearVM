@@ -16,7 +16,16 @@
  * ABI safety (SysV AMD64 & Win64):
  *   void fn(const void *in_planes, void *scratch_planes, void *out_planes);
  *   AVX-512 path touches only volatile registers (r9, r10, r11, zmm0, zmm1) +
- *   vzeroupper before ret. SWAR path saves/restores callee-saved r12..r15.
+ *   vzeroupper before ret (leaf frame). SWAR path saves/restores callee-saved
+ *   r12..r15. On x86_64 both paths emit an `endbr64` landing pad (safe 4-byte
+ *   NOP on pre-CET CPUs; required for Intel CET/IBT `__CET__ & 1`).
+ *   On Win64, dynamic SWAR frames do not register SEH RUNTIME_FUNCTION /
+ *   UNWIND_INFO via RtlAddFunctionTable; use SPUR_TL_MODE_C99 if structured
+ *   exception unwinding across JIT frames is required.
+ *   On macOS/ARM64, W^X helpers carry MAP_JIT / pthread_jit_write_protect_np /
+ *   sys_icache_invalidate compile-time guards (AArch64 executes SPUR_TL_MODE_C99).
+ *   If executable allocation or PROT_EXEC transition fails (e.g. SELinux/PaX),
+ *   compilation degrades gracefully to SPUR_TL_MODE_C99 and returns 0.
  */
 #ifndef SPUR_TERNLOG_JIT_H
 #define SPUR_TERNLOG_JIT_H
@@ -31,6 +40,11 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -278,20 +292,70 @@ static inline void spur_tl_swar_gate_body(spur_tl_emit_t *e, uint8_t imm8) {
     }
 }
 
+static inline size_t spur_tl_page_size(void) {
+#if defined(_WIN32)
+    return 4096u;
+#else
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps >= 4096 && ((unsigned long)ps & ((unsigned long)ps - 1u)) == 0u) {
+        return (size_t)ps;
+    }
+    return 4096u;
+#endif
+}
+
+static inline void spur_tl_emit_endbr64(spur_tl_emit_t *e) {
+    /* Intel CET/IBT indirect-branch landing pad (F3 0F 1E FA).
+     * Required when __CET__ & 1 or OS IBT enforcement is active; decodes as a
+     * harmless 4-byte NOP on pre-CET x86-64 CPUs. */
+#if defined(__CET__) && (__CET__ & 1)
+    spur_tl_e8(e, 0xF3u); spur_tl_e8(e, 0x0Fu); spur_tl_e8(e, 0x1Eu); spur_tl_e8(e, 0xFAu);
+#else
+    spur_tl_e8(e, 0xF3u); spur_tl_e8(e, 0x0Fu); spur_tl_e8(e, 0x1Eu); spur_tl_e8(e, 0xFAu);
+#endif
+}
+
 static inline uint8_t *spur_tl_alloc_rw(size_t cap) {
 #if defined(_WIN32)
     return (uint8_t *)VirtualAlloc(NULL, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#elif defined(__APPLE__) && defined(MAP_JIT) && (defined(__arm64__) || defined(__aarch64__))
+    /* Apple Silicon W^X contract: allocate MAP_JIT RWX and toggle write protection per-thread. */
+    void *p = mmap(NULL, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    return (p == MAP_FAILED) ? NULL : (uint8_t *)p;
+#elif defined(__APPLE__) && defined(MAP_JIT)
+    void *p = mmap(NULL, cap, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    return (p == MAP_FAILED) ? NULL : (uint8_t *)p;
 #else
     void *p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return (p == MAP_FAILED) ? NULL : (uint8_t *)p;
 #endif
 }
 
+static inline void spur_tl_write_begin(void) {
+#if defined(__APPLE__) && defined(MAP_JIT) && (defined(__arm64__) || defined(__aarch64__))
+    pthread_jit_write_protect_np(0);
+#endif
+}
+
 static inline int spur_tl_protect_rx(uint8_t *buf, size_t cap, size_t len) {
-#if defined(_WIN32)
+#if defined(SPUR_TL_TEST_FAIL_PROTECT_RX)
+    (void)buf; (void)cap; (void)len;
+    return -1;
+#elif defined(_WIN32)
     DWORD old = 0;
     if (!VirtualProtect(buf, cap, PAGE_EXECUTE_READ, &old)) return -1;
     FlushInstructionCache(GetCurrentProcess(), buf, len);
+    return 0;
+#elif defined(__APPLE__) && defined(MAP_JIT) && (defined(__arm64__) || defined(__aarch64__))
+    (void)cap;
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(buf, len);
+    return 0;
+#elif defined(__APPLE__)
+    if (mprotect(buf, cap, PROT_READ | PROT_EXEC) != 0) return -1;
+    sys_icache_invalidate(buf, len);
     return 0;
 #else
     if (mprotect(buf, cap, PROT_READ | PROT_EXEC) != 0) return -1;
@@ -371,14 +435,22 @@ static inline int spur_ternlog_compile(
         chosen = SPUR_TL_MODE_SWAR_JIT;
     }
     if (chosen == SPUR_TL_MODE_AVX512 || chosen == SPUR_TL_MODE_SWAR_JIT) {
+        size_t page = spur_tl_page_size();
         size_t est = 128u + (size_t)(n_gates + n_out) * (chosen == SPUR_TL_MODE_AVX512 ? 40u : 220u);
-        size_t cap = (est + 4095u) & ~(size_t)4095u;
+        size_t cap = (est + (page - 1u)) & ~(page - 1u);
         if (cap > SPUR_TL_CODE_CAP) { spur_ternlog_free(out); return -1; }
         uint8_t *buf = spur_tl_alloc_rw(cap);
-        if (!buf) { spur_ternlog_free(out); return -1; }
+        if (!buf) {
+            /* Graceful fallback (e.g. execmem/mmap restricted) to portable C99 backend. */
+            out->backend = SPUR_TL_MODE_C99;
+            return 0;
+        }
+        spur_tl_write_begin();
         spur_tl_emit_t e = { buf, 0u, cap, 0 };
 
         if (chosen == SPUR_TL_MODE_AVX512) {
+            /* Leaf frame on SysV & Win64 (volatile r9..r11, zmm0..zmm1 only). */
+            spur_tl_emit_endbr64(&e);
             spur_tl_emit_abi_setup(&e);
             for (uint32_t g = 0; g < n_gates && !e.err; g++) {
                 spur_tl_evex_load(&e, 0, gates[g].a, n_in);
@@ -393,6 +465,12 @@ static inline int spur_ternlog_compile(
             spur_tl_e8(&e, 0xC5u); spur_tl_e8(&e, 0xF8u); spur_tl_e8(&e, 0x77u); /* vzeroupper */
             spur_tl_e8(&e, 0xC3u);                                     /* ret */
         } else {
+#if defined(_WIN32) && defined(_M_X64)
+            /* Win64 SEH note: pushes callee-saved r12..r15 without registering
+             * RUNTIME_FUNCTION / UNWIND_INFO via RtlAddFunctionTable; safe for
+             * branchless bit-logic that raises no exceptions. */
+#endif
+            spur_tl_emit_endbr64(&e);
             /* push r12..r15 */
             spur_tl_e8(&e, 0x41u); spur_tl_e8(&e, 0x54u);
             spur_tl_e8(&e, 0x41u); spur_tl_e8(&e, 0x55u);
@@ -427,10 +505,19 @@ static inline int spur_ternlog_compile(
             spur_tl_e8(&e, 0xC3u);
         }
 
-        if (e.err || spur_tl_protect_rx(buf, cap, e.len) != 0) {
+        if (e.err) {
             spur_tl_free_code(buf, cap);
             spur_ternlog_free(out);
             return -1;
+        }
+        if (spur_tl_protect_rx(buf, cap, e.len) != 0) {
+            /* Graceful fallback when PROT_EXEC / W^X transition fails (SELinux/PaX). */
+            spur_tl_free_code(buf, cap);
+            out->code = NULL;
+            out->code_cap = 0u;
+            out->code_len = 0u;
+            out->backend = SPUR_TL_MODE_C99;
+            return 0;
         }
         out->code = buf;
         out->code_cap = cap;
